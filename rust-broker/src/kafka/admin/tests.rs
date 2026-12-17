@@ -1159,3 +1159,440 @@ fn topic_names_helper() {
     s.topics.insert("x".into(), TopicInfo { partitions: BTreeMap::new(), configs: BTreeMap::new() });
     assert_eq!(topic_names(&s)["x"], 0);
 }
+
+#[tokio::test]
+async fn delete_records_updates_low_watermark_and_validates_bounds() {
+    let e = env();
+    make_topic(&e, "dr", 1, 1, &[]).await;
+    let log = e.st.log_manager.get_partition("dr", 0).await.unwrap();
+    {
+        let mut g = log.lock().await;
+        for i in 0..5u8 {
+            g.append(&[i; 16]).unwrap();
+        }
+        assert_eq!(g.high_watermark, 5);
+        assert_eq!(g.effective_log_start_offset(), 0);
+    }
+
+    // Test v0, v1, v2 (v2 is flexible)
+    for (v, req_off, expected_err, expected_lwm) in [
+        (0i16, 2i64, E_NONE, 2i64),
+        (1, 99, E_OFFSET_OUT_OF_RANGE, -1),
+        (2, -1, E_NONE, 5), // -1 deletes up to high_watermark
+    ] {
+        let flex = is_flexible(21, v);
+        let out = call(&e.st, 21, v, |w| {
+            w.arr(1)
+                .str("dr")
+                .arr(1)
+                .i32(0)
+                .i64(req_off)
+                .tagged()
+                .tagged()
+                .i32(1000)
+                .tagged();
+        })
+        .await;
+        let mut r = Rd::new(&out, flex);
+        assert_eq!(r.i32().unwrap(), 0); // throttle_time_ms
+        assert_eq!(r.arr().unwrap(), 1);
+        assert_eq!(r.str().unwrap(), "dr");
+        assert_eq!(r.arr().unwrap(), 1);
+        assert_eq!(r.i32().unwrap(), 0);
+        assert_eq!(r.i64().unwrap(), expected_lwm, "v{v} low_watermark");
+        assert_eq!(r.i16().unwrap(), expected_err, "v{v} error_code");
+        r.tagged().unwrap();
+        r.tagged().unwrap();
+        r.tagged().unwrap();
+        assert_eq!(r.remaining(), 0);
+    }
+
+    // ListOffsets earliest (-2) must report the updated log_start_offset (5)
+    let out = call(&e.st, 2, 7, |w| {
+        w.i32(-1)
+            .i8(0)
+            .arr(1)
+            .str("dr")
+            .arr(1)
+            .i32(0)
+            .i32(-1)
+            .i64(-2)
+            .tagged()
+            .tagged()
+            .tagged();
+    })
+    .await;
+    let mut r = Rd::new(&out, true);
+    r.i32().unwrap(); // throttle
+    assert_eq!(r.arr().unwrap(), 1);
+    assert_eq!(r.str().unwrap(), "dr");
+    assert_eq!(r.arr().unwrap(), 1);
+    assert_eq!(r.i32().unwrap(), 0);
+    assert_eq!(r.i16().unwrap(), E_NONE);
+    r.i64().unwrap(); // ts
+    assert_eq!(r.i64().unwrap(), 5); // earliest == new low watermark
+}
+
+#[tokio::test]
+async fn offset_delete_removes_committed_offsets_and_handles_errors() {
+    let e = env();
+    // Pick a group coordinated by broker 1 (e.st.my_id() == 1)
+    let gid = (0..100)
+        .map(|i| format!("od-grp-{i}"))
+        .find(|g| e.st.is_coordinator(g))
+        .unwrap();
+
+    // Unknown group -> GROUP_ID_NOT_FOUND (69)
+    let out = call(&e.st, 47, 0, |w| {
+        w.str(&gid).arr(1).str("t1").arr(1).i32(0);
+    })
+    .await;
+    let mut r = Rd::new(&out, false);
+    assert_eq!(r.i16().unwrap(), crate::kafka::groups::GROUP_ID_NOT_FOUND);
+    assert_eq!(r.i32().unwrap(), 0);
+    assert_eq!(r.arr().unwrap(), 0);
+
+    // Commit two offsets as standalone (empty group)
+    e.st.groups.cache_offsets(&gid, vec![("t1".into(), 0, 42), ("t1".into(), 1, 99)]);
+    assert_eq!(e.st.groups.get_offset(&gid, "t1", 0).unwrap().offset, 42);
+    assert_eq!(e.st.groups.get_offset(&gid, "t1", 1).unwrap().offset, 99);
+
+    // Delete only partition 0
+    let out = call(&e.st, 47, 0, |w| {
+        w.str(&gid).arr(1).str("t1").arr(1).i32(0);
+    })
+    .await;
+    let mut r = Rd::new(&out, false);
+    assert_eq!(r.i16().unwrap(), E_NONE);
+    assert_eq!(r.i32().unwrap(), 0);
+    assert_eq!(r.arr().unwrap(), 1);
+    assert_eq!(r.str().unwrap(), "t1");
+    assert_eq!(r.arr().unwrap(), 1);
+    assert_eq!(r.i32().unwrap(), 0);
+    assert_eq!(r.i16().unwrap(), E_NONE);
+    assert_eq!(r.remaining(), 0);
+
+    assert!(e.st.groups.get_offset(&gid, "t1", 0).is_none());
+    assert_eq!(e.st.groups.get_offset(&gid, "t1", 1).unwrap().offset, 99);
+}
+
+#[tokio::test]
+async fn alter_and_list_partition_reassignments_lifecycle() {
+    let e = env();
+    make_topic(&e, "reass", 2, 1, &[]).await;
+
+    // 1. Start reassignment for reass-0 -> [2, 3]
+    let out = call(&e.st, 45, 0, |w| {
+        w.i32(1000)
+            .arr(1)
+            .str("reass")
+            .arr(1)
+            .i32(0)
+            .arr(2)
+            .i32(2)
+            .i32(3)
+            .tagged()
+            .tagged()
+            .tagged();
+    })
+    .await;
+    let mut r = Rd::new(&out, true);
+    assert_eq!(r.i32().unwrap(), 0); // throttle
+    assert_eq!(r.i16().unwrap(), E_NONE);
+    assert_eq!(r.nstr().unwrap(), None);
+    assert_eq!(r.arr().unwrap(), 1);
+    assert_eq!(r.str().unwrap(), "reass");
+    assert_eq!(r.arr().unwrap(), 1);
+    assert_eq!(r.i32().unwrap(), 0);
+    assert_eq!(r.i16().unwrap(), E_NONE);
+    assert_eq!(r.nstr().unwrap(), None);
+    r.tagged().unwrap();
+    r.tagged().unwrap();
+    r.tagged().unwrap();
+    assert_eq!(r.remaining(), 0);
+
+    // 2. List all ongoing reassignments (null topics array)
+    let out = call(&e.st, 46, 0, |w| {
+        w.i32(1000).null_arr().tagged();
+    })
+    .await;
+    let mut r = Rd::new(&out, true);
+    assert_eq!(r.i32().unwrap(), 0);
+    assert_eq!(r.i16().unwrap(), E_NONE);
+    assert_eq!(r.nstr().unwrap(), None);
+    assert_eq!(r.arr().unwrap(), 1);
+    assert_eq!(r.str().unwrap(), "reass");
+    assert_eq!(r.arr().unwrap(), 1);
+    assert_eq!(r.i32().unwrap(), 0);
+    let reps_n = r.arr().unwrap();
+    let mut reps = Vec::new();
+    for _ in 0..reps_n {
+        reps.push(r.i32().unwrap());
+    }
+    let add_n = r.arr().unwrap();
+    let mut adding = Vec::new();
+    for _ in 0..add_n {
+        adding.push(r.i32().unwrap());
+    }
+    let rem_n = r.arr().unwrap();
+    let mut removing = Vec::new();
+    for _ in 0..rem_n {
+        removing.push(r.i32().unwrap());
+    }
+    r.tagged().unwrap();
+    r.tagged().unwrap();
+    r.tagged().unwrap();
+    assert_eq!(r.remaining(), 0);
+    assert!(reps.contains(&2) && reps.contains(&3));
+    assert_eq!(adding, vec![2, 3]);
+    assert_eq!(removing, vec![1]);
+
+    // 3. Cancel reassignment (replicas = null) -> E_NONE; cancelling again -> NO_REASSIGNMENT_IN_PROGRESS (85)
+    for expected in [E_NONE, E_NO_REASSIGNMENT_IN_PROGRESS] {
+        let out = call(&e.st, 45, 0, |w| {
+            w.i32(1000)
+                .arr(1)
+                .str("reass")
+                .arr(1)
+                .i32(0)
+                .null_arr()
+                .tagged()
+                .tagged()
+                .tagged();
+        })
+        .await;
+        let mut r = Rd::new(&out, true);
+        r.i32().unwrap();
+        assert_eq!(r.i16().unwrap(), E_NONE);
+        r.nstr().unwrap();
+        assert_eq!(r.arr().unwrap(), 1);
+        r.str().unwrap();
+        assert_eq!(r.arr().unwrap(), 1);
+        r.i32().unwrap();
+        assert_eq!(r.i16().unwrap(), expected);
+    }
+
+    // 4. Duplicate/empty replica assignment -> INVALID_REPLICA_ASSIGNMENT (39)
+    let out = call(&e.st, 45, 0, |w| {
+        w.i32(1000)
+            .arr(1)
+            .str("reass")
+            .arr(1)
+            .i32(0)
+            .arr(2)
+            .i32(2)
+            .i32(2)
+            .tagged()
+            .tagged()
+            .tagged();
+    })
+    .await;
+    let mut r = Rd::new(&out, true);
+    r.i32().unwrap();
+    assert_eq!(r.i16().unwrap(), E_NONE);
+    r.nstr().unwrap();
+    r.arr().unwrap();
+    r.str().unwrap();
+    r.arr().unwrap();
+    r.i32().unwrap();
+    assert_eq!(r.i16().unwrap(), E_INVALID_REPLICA_ASSIGNMENT);
+}
+
+#[tokio::test]
+async fn kip848_consumer_group_heartbeat_cooperative_rebalance_and_describe() {
+    let e = env();
+    make_topic(&e, "events", 4, 1, &[]).await;
+    let gid = (0..100)
+        .map(|i| format!("kip848-grp-{i}"))
+        .find(|g| e.st.is_coordinator(g))
+        .unwrap();
+
+    let send_hb = |member_id: &str, epoch: i32, subs: Option<&[&str]>| {
+        let gid = gid.clone();
+        let mid = member_id.to_string();
+        let subs: Option<Vec<String>> = subs.map(|s| s.iter().map(|x| (*x).to_string()).collect());
+        let st = e.st.clone();
+        async move {
+            let out = call(&st, 68, 0, |w| {
+                w.str(&gid)
+                    .str(&mid)
+                    .i32(epoch)
+                    .nstr(None) // instance_id
+                    .nstr(Some("a")) // rack_id
+                    .i32(30_000); // rebalance_timeout_ms
+                match &subs {
+                    None => { w.null_arr(); }
+                    Some(v) => {
+                        w.arr(v.len());
+                        for t in v {
+                            w.str(t);
+                        }
+                    }
+                }
+                w.nstr(Some("uniform")) // server_assignor
+                    .null_arr() // owned_topic_partitions
+                    .tagged();
+            })
+            .await;
+            let mut r = Rd::new(&out, true);
+            assert_eq!(r.i32().unwrap(), 0); // throttle
+            let err = r.i16().unwrap();
+            let _msg = r.nstr().unwrap();
+            let out_mid = r.nstr().unwrap();
+            let out_epoch = r.i32().unwrap();
+            let hb_ms = r.i32().unwrap();
+            assert!(hb_ms > 0);
+            let asg = if r.i8().unwrap() < 0 {
+                None
+            } else {
+                let mut tps = Vec::new();
+                for _ in 0..r.arr().unwrap() {
+                    let tid = r.uuid().unwrap();
+                    let mut ps = Vec::new();
+                    for _ in 0..r.arr().unwrap() {
+                        ps.push(r.i32().unwrap());
+                    }
+                    r.tagged().unwrap();
+                    tps.push((tid, ps));
+                }
+                r.tagged().unwrap();
+                Some(tps)
+            };
+            r.tagged().unwrap();
+            assert_eq!(r.remaining(), 0);
+            (err, out_mid, out_epoch, asg)
+        }
+    };
+
+    // 1. Member 1 joins (epoch 0, empty member_id) -> gets all 4 partitions of "events"
+    let (err, m1_opt, ep1, asg1) = send_hb("", 0, Some(&["events"])).await;
+    assert_eq!(err, E_NONE);
+    let m1 = m1_opt.unwrap();
+    assert!(!m1.is_empty());
+    assert_eq!(ep1, 1);
+    let asg1 = asg1.unwrap();
+    assert_eq!(asg1.len(), 1);
+    assert_eq!(asg1[0].0, topic_uuid("events"));
+    assert_eq!(asg1[0].1, vec![0, 1, 2, 3]);
+
+    // 2. Member 2 joins (epoch 0) -> cooperative rebalance!
+    // M1 still owns [0,1,2,3], so M2 initially gets [] while group is Reconciling.
+    let (err, m2_opt, ep2, asg2) = send_hb("", 0, Some(&["events"])).await;
+    assert_eq!(err, E_NONE);
+    let m2 = m2_opt.unwrap();
+    assert_eq!(ep2, 2);
+    assert!(asg2.unwrap().is_empty(), "cooperative: M2 must not steal partitions before M1 revokes");
+
+    // 3. ConsumerGroupDescribe shows Reconciling state with 2 members
+    let describe_once = || {
+        let gid = gid.clone();
+        let st = e.st.clone();
+        async move {
+            let out = call(&st, 69, 0, |w| {
+                w.arr(1).str(&gid).bool(false).tagged();
+            })
+            .await;
+            let mut r = Rd::new(&out, true);
+            assert_eq!(r.i32().unwrap(), 0);
+            assert_eq!(r.arr().unwrap(), 1);
+            let err = r.i16().unwrap();
+            let _msg = r.nstr().unwrap();
+            let g = r.str().unwrap();
+            let state = r.str().unwrap();
+            let g_epoch = r.i32().unwrap();
+            let a_epoch = r.i32().unwrap();
+            let assignor = r.str().unwrap();
+            let mut members = Vec::new();
+            for _ in 0..r.arr().unwrap() {
+                let mid = r.str().unwrap();
+                let _inst = r.nstr().unwrap();
+                let _rack = r.nstr().unwrap();
+                let mepoch = r.i32().unwrap();
+                let _cid = r.str().unwrap();
+                let _host = r.str().unwrap();
+                let mut subs = Vec::new();
+                for _ in 0..r.arr().unwrap() {
+                    subs.push(r.str().unwrap());
+                }
+                let _regex = r.nstr().unwrap();
+                let mut cur = Vec::new();
+                for _ in 0..r.arr().unwrap() {
+                    let _tid = r.uuid().unwrap();
+                    let tn = r.str().unwrap();
+                    let mut ps = Vec::new();
+                    for _ in 0..r.arr().unwrap() {
+                        ps.push(r.i32().unwrap());
+                    }
+                    r.tagged().unwrap();
+                    cur.push((tn, ps));
+                }
+                r.tagged().unwrap();
+                let mut tgt = Vec::new();
+                for _ in 0..r.arr().unwrap() {
+                    let _tid = r.uuid().unwrap();
+                    let tn = r.str().unwrap();
+                    let mut ps = Vec::new();
+                    for _ in 0..r.arr().unwrap() {
+                        ps.push(r.i32().unwrap());
+                    }
+                    r.tagged().unwrap();
+                    tgt.push((tn, ps));
+                }
+                r.tagged().unwrap();
+                r.tagged().unwrap();
+                members.push((mid, mepoch, subs, cur, tgt));
+            }
+            let _auth = r.i32().unwrap();
+            r.tagged().unwrap();
+            r.tagged().unwrap();
+            assert_eq!(r.remaining(), 0);
+            (err, g, state, g_epoch, a_epoch, assignor, members)
+        }
+    };
+
+    let (err, _, state, g_ep, a_ep, assignor, members) = describe_once().await;
+    assert_eq!(err, E_NONE);
+    assert_eq!(state, "Reconciling");
+    assert_eq!(g_ep, 2);
+    assert_eq!(a_ep, 2);
+    assert_eq!(assignor, "uniform");
+    assert_eq!(members.len(), 2);
+
+    // 4. M1 heartbeats -> revokes 2 partitions and advances to epoch 2
+    let (err, _, ep1_new, asg1_new) = send_hb(&m1, ep1, None).await;
+    assert_eq!(err, E_NONE);
+    assert_eq!(ep1_new, 2);
+    let m1_parts = asg1_new.unwrap()[0].1.clone();
+    assert_eq!(m1_parts.len(), 2);
+
+    // 5. M2 heartbeats -> acquires the 2 revoked partitions -> group becomes Stable!
+    let (err, _, ep2_new, asg2_new) = send_hb(&m2, ep2, None).await;
+    assert_eq!(err, E_NONE);
+    assert_eq!(ep2_new, 2);
+    let m2_parts = asg2_new.unwrap()[0].1.clone();
+    assert_eq!(m2_parts.len(), 2);
+
+    // Combined partitions cover [0, 1, 2, 3] with no overlap
+    let mut all_parts = [m1_parts, m2_parts].concat();
+    all_parts.sort();
+    assert_eq!(all_parts, vec![0, 1, 2, 3]);
+
+    let (err, _, state, _, _, _, _) = describe_once().await;
+    assert_eq!(err, E_NONE);
+    assert_eq!(state, "Stable");
+
+    // 6. Stale epoch returns FENCED_MEMBER_EPOCH (110)
+    let (err, _, _, _) = send_hb(&m1, 1, None).await;
+    assert_eq!(err, crate::kafka::groups::FENCED_MEMBER_EPOCH);
+
+    // 7. M2 leaves (epoch -1) -> M1 heartbeats and reclaims all 4 partitions
+    let (err, _, ep_left, asg_left) = send_hb(&m2, -1, None).await;
+    assert_eq!(err, E_NONE);
+    assert_eq!(ep_left, -1);
+    assert!(asg_left.is_none());
+
+    let (err, _, ep1_final, asg1_final) = send_hb(&m1, ep1_new, None).await;
+    assert_eq!(err, E_NONE);
+    assert_eq!(ep1_final, 3);
+    assert_eq!(asg1_final.unwrap()[0].1, vec![0, 1, 2, 3]);
+}

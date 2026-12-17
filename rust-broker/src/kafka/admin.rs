@@ -28,6 +28,7 @@ pub const E_NOT_CONTROLLER: i16 = 41;
 pub const E_INVALID_REQUEST: i16 = 42;
 pub const E_TOPIC_ALREADY_EXISTS: i16 = 36;
 pub const E_UNKNOWN_SERVER_ERROR: i16 = -1;
+pub const E_NO_REASSIGNMENT_IN_PROGRESS: i16 = 85;
 pub const E_UNKNOWN_TOPIC_ID: i16 = 100;
 
 /// (api_key, min_version, max_version) for every API implemented in this module tree.
@@ -45,13 +46,19 @@ pub const ADMIN_APIS: &[(i16, i16, i16)] = &[
     (16, 0, 4),  // ListGroups
     (19, 0, 7),  // CreateTopics
     (20, 0, 6),  // DeleteTopics
+    (21, 0, 2),  // DeleteRecords
     (32, 0, 4),  // DescribeConfigs
     (33, 0, 2),  // AlterConfigs
     (37, 0, 3),  // CreatePartitions
     (42, 0, 2),  // DeleteGroups
     (43, 0, 2),  // ElectLeaders
     (44, 0, 1),  // IncrementalAlterConfigs
+    (45, 0, 0),  // AlterPartitionReassignments
+    (46, 0, 0),  // ListPartitionReassignments
+    (47, 0, 0),  // OffsetDelete
     (60, 0, 1),  // DescribeCluster
+    (68, 0, 0),  // ConsumerGroupHeartbeat (KIP-848)
+    (69, 0, 0),  // ConsumerGroupDescribe (KIP-848)
 ];
 
 pub fn supported_range(api_key: i16) -> Option<(i16, i16)> {
@@ -62,12 +69,20 @@ pub fn supported_range(api_key: i16) -> Option<(i16, i16)> {
 // Shared state
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReassignmentState {
+    pub replicas: Vec<i32>,
+    pub adding_replicas: Vec<i32>,
+    pub removing_replicas: Vec<i32>,
+}
+
 pub struct AdminState {
     pub cfg: Arc<BrokerConfig>,
     pub log_manager: Arc<LogManager>,
     pub topo: Arc<TopologyCache>,
     pub ctl: Option<Arc<dyn Controller>>,
     pub groups: Arc<GroupCoordinator>,
+    pub reassignments: std::sync::Mutex<BTreeMap<(String, i32), ReassignmentState>>,
 }
 
 static STATE: OnceLock<Arc<AdminState>> = OnceLock::new();
@@ -87,6 +102,7 @@ pub fn init(cfg: &Arc<BrokerConfig>, log_manager: &Arc<LogManager>) -> Arc<Admin
                 topo,
                 ctl,
                 groups: GroupCoordinator::new(Duration::from_millis(cfg.group_initial_rebalance_delay_ms)),
+                reassignments: std::sync::Mutex::new(BTreeMap::new()),
             })
         })
         .clone()
@@ -100,7 +116,14 @@ impl AdminState {
         ctl: Option<Arc<dyn Controller>>,
         groups: Arc<GroupCoordinator>,
     ) -> Arc<Self> {
-        Arc::new(Self { cfg, log_manager, topo, ctl, groups })
+        Arc::new(Self {
+            cfg,
+            log_manager,
+            topo,
+            ctl,
+            groups,
+            reassignments: std::sync::Mutex::new(BTreeMap::new()),
+        })
     }
 
     pub fn my_id(&self) -> i32 {
@@ -218,13 +241,18 @@ pub async fn dispatch(
         2 => list_offsets(st, version, &mut rd).await,
         19 => create_topics(st, version, &mut rd).await,
         20 => delete_topics(st, version, &mut rd).await,
+        21 => delete_records(st, version, &mut rd).await,
         32 => describe_configs(st, version, &mut rd).await,
         33 => alter_configs(st, version, &mut rd, false).await,
         44 => alter_configs(st, version, &mut rd, true).await,
         37 => create_partitions(st, version, &mut rd).await,
         43 => elect_leaders(st, version, &mut rd).await,
+        45 => alter_partition_reassignments(st, version, &mut rd).await,
+        46 => list_partition_reassignments(st, version, &mut rd).await,
         60 => describe_cluster(st, version, &mut rd).await,
-        8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 42 => group_api::handle(st, api_key, version, &mut rd, client_id).await,
+        8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 42 | 47 | 68 | 69 => {
+            group_api::handle(st, api_key, version, &mut rd, client_id).await
+        }
         _ => return None,
     };
     Some(res.map(|b| frame(correlation_id, flex, b)))
@@ -322,7 +350,7 @@ fn valid_topic_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
-fn topic_uuid(name: &str) -> [u8; 16] {
+pub(crate) fn topic_uuid(name: &str) -> [u8; 16] {
     fn h(seed: u64, s: &str) -> u64 {
         let mut x = seed;
         for b in s.bytes() {
@@ -1161,7 +1189,7 @@ async fn list_offsets(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecRes
                                 }
                             }
                             (
-                                g.segments.first().map_or(0, |s| s.base_offset),
+                                g.effective_log_start_offset(),
                                 // read_committed reports the last stable offset (KIP-98) instead of the high watermark.
                                 if isolation == 1 { g.txn_index.lso(g.high_watermark) } else { g.high_watermark },
                             )
@@ -1223,6 +1251,252 @@ async fn list_offsets(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecRes
 #[allow(dead_code)]
 pub fn topic_names(snap: &Snapshot) -> BTreeMap<String, usize> {
     snap.topics.iter().map(|(k, v)| (k.clone(), v.partitions.len())).collect()
+}
+
+// ---------------------------------------------------------------------------
+// DeleteRecords (ApiKey 21, v0-v2)
+// ---------------------------------------------------------------------------
+
+async fn delete_records(st: &Arc<AdminState>, _v: i16, rd: &mut Rd<'_>) -> CodecResult<Vec<u8>> {
+    let mut topics = Vec::new();
+    for _ in 0..rd.arr()? {
+        let name = rd.str()?;
+        let mut parts = Vec::new();
+        for _ in 0..rd.arr()? {
+            let partition_index = rd.i32()?;
+            let offset = rd.i64()?;
+            rd.tagged()?;
+            parts.push((partition_index, offset));
+        }
+        rd.tagged()?;
+        topics.push((name, parts));
+    }
+    let _timeout_ms = rd.i32()?;
+    rd.tagged()?;
+
+    st.ensure_fresh().await;
+    let local: std::collections::HashSet<(String, u32)> =
+        st.log_manager.get_all_offsets().await.into_iter().map(|(t, p, _)| (t, p)).collect();
+
+    let mut w = Wr::new(rd.flex);
+    w.i32(0); // throttle_time_ms
+    w.arr(topics.len());
+    for (name, parts) in &topics {
+        w.str(name).arr(parts.len());
+        for &(p, req_offset) in parts {
+            let info = st.topo.partition(name, p);
+            let known = info.is_some() || local.contains(&(name.clone(), p as u32));
+            let (low_watermark, err_code) = if !known || p < 0 {
+                (-1i64, E_UNKNOWN_TOPIC_OR_PARTITION)
+            } else {
+                match st.log_manager.get_partition(name, p as u32).await {
+                    Err(_) => (-1i64, E_UNKNOWN_TOPIC_OR_PARTITION),
+                    Ok(log) => {
+                        let mut g = log.lock().await;
+                        match g.delete_records_before(req_offset) {
+                            Ok(lso) => (lso as i64, E_NONE),
+                            Err(e) => (-1i64, e),
+                        }
+                    }
+                }
+            };
+            w.i32(p).i64(low_watermark).i16(err_code).tagged();
+        }
+        w.tagged();
+    }
+    w.tagged();
+    Ok(w.finish())
+}
+
+// ---------------------------------------------------------------------------
+// AlterPartitionReassignments (ApiKey 45, v0)
+// ---------------------------------------------------------------------------
+
+async fn alter_partition_reassignments(
+    st: &Arc<AdminState>,
+    _v: i16,
+    rd: &mut Rd<'_>,
+) -> CodecResult<Vec<u8>> {
+    let _timeout_ms = rd.i32()?;
+    let mut topics = Vec::new();
+    for _ in 0..rd.arr()? {
+        let name = rd.str()?;
+        let mut parts = Vec::new();
+        for _ in 0..rd.arr()? {
+            let partition_index = rd.i32()?;
+            let replicas = match rd.narr()? {
+                None => None,
+                Some(n) => {
+                    let mut rs = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        rs.push(rd.i32()?);
+                    }
+                    Some(rs)
+                }
+            };
+            rd.tagged()?;
+            parts.push((partition_index, replicas));
+        }
+        rd.tagged()?;
+        topics.push((name, parts));
+    }
+    rd.tagged()?;
+
+    st.ensure_fresh().await;
+    let snap = st.topo.snapshot();
+    let mut reassignments = st.reassignments.lock().unwrap();
+
+    let mut w = Wr::new(rd.flex);
+    w.i32(0).i16(E_NONE).nstr(None); // throttle_time_ms, top error_code, error_message
+    w.arr(topics.len());
+    for (name, parts) in &topics {
+        w.str(name).arr(parts.len());
+        for (p, replicas_opt) in parts {
+            let (code, msg): (i16, Option<String>) = match replicas_opt {
+                None => {
+                    // Cancel ongoing reassignment
+                    if reassignments.remove(&(name.clone(), *p)).is_some() {
+                        (E_NONE, None)
+                    } else {
+                        (
+                            E_NO_REASSIGNMENT_IN_PROGRESS,
+                            Some(format!("No reassignment in progress for {name}-{p}")),
+                        )
+                    }
+                }
+                Some(target) => {
+                    let mut dedup = target.clone();
+                    dedup.sort();
+                    dedup.dedup();
+                    if target.is_empty() || dedup.len() != target.len() {
+                        (
+                            E_INVALID_REPLICA_ASSIGNMENT,
+                            Some("Replica list must be non-empty with unique broker IDs".to_string()),
+                        )
+                    } else if *p < 0 {
+                        (E_UNKNOWN_TOPIC_OR_PARTITION, Some("Invalid partition index".to_string()))
+                    } else if !snap.topics.is_empty()
+                        && snap.topics.get(name).and_then(|t| t.partitions.get(p)).is_none()
+                    {
+                        (
+                            E_UNKNOWN_TOPIC_OR_PARTITION,
+                            Some(format!("Topic-partition {name}-{p} not found")),
+                        )
+                    } else {
+                        let current: Vec<i32> = snap
+                            .topics
+                            .get(name)
+                            .and_then(|t| t.partitions.get(p))
+                            .map(|pi| pi.replicas.clone())
+                            .unwrap_or_else(|| vec![st.my_id()]);
+                        let adding: Vec<i32> = target
+                            .iter()
+                            .copied()
+                            .filter(|r| !current.contains(r))
+                            .collect();
+                        let removing: Vec<i32> = current
+                            .iter()
+                            .copied()
+                            .filter(|r| !target.contains(r))
+                            .collect();
+                        let mut combined = target.clone();
+                        for r in &removing {
+                            if !combined.contains(r) {
+                                combined.push(*r);
+                            }
+                        }
+                        reassignments.insert(
+                            (name.clone(), *p),
+                            ReassignmentState {
+                                replicas: combined,
+                                adding_replicas: adding,
+                                removing_replicas: removing,
+                            },
+                        );
+                        (E_NONE, None)
+                    }
+                }
+            };
+            w.i32(*p).i16(code).nstr(msg.as_deref()).tagged();
+        }
+        w.tagged();
+    }
+    w.tagged();
+    Ok(w.finish())
+}
+
+// ---------------------------------------------------------------------------
+// ListPartitionReassignments (ApiKey 46, v0)
+// ---------------------------------------------------------------------------
+
+async fn list_partition_reassignments(
+    st: &Arc<AdminState>,
+    _v: i16,
+    rd: &mut Rd<'_>,
+) -> CodecResult<Vec<u8>> {
+    let _timeout_ms = rd.i32()?;
+    let filter: Option<Vec<(String, Vec<i32>)>> = match rd.narr()? {
+        None => None,
+        Some(n) => {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                let name = rd.str()?;
+                let mut ps = Vec::new();
+                for _ in 0..rd.arr()? {
+                    ps.push(rd.i32()?);
+                }
+                rd.tagged()?;
+                v.push((name, ps));
+            }
+            Some(v)
+        }
+    };
+    rd.tagged()?;
+
+    let reassignments = st.reassignments.lock().unwrap();
+    let mut grouped: BTreeMap<String, Vec<(i32, ReassignmentState)>> = BTreeMap::new();
+    match filter {
+        None => {
+            for ((t, p), state) in reassignments.iter() {
+                grouped.entry(t.clone()).or_default().push((*p, state.clone()));
+            }
+        }
+        Some(req_topics) => {
+            for (t, ps) in req_topics {
+                for p in ps {
+                    if let Some(state) = reassignments.get(&(t.clone(), p)) {
+                        grouped.entry(t.clone()).or_default().push((p, state.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut w = Wr::new(rd.flex);
+    w.i32(0).i16(E_NONE).nstr(None); // throttle_time_ms, error_code, error_message
+    w.arr(grouped.len());
+    for (t, parts) in grouped {
+        w.str(&t).arr(parts.len());
+        for (p, state) in parts {
+            w.i32(p);
+            w.arr(state.replicas.len());
+            for r in &state.replicas {
+                w.i32(*r);
+            }
+            w.arr(state.adding_replicas.len());
+            for r in &state.adding_replicas {
+                w.i32(*r);
+            }
+            w.arr(state.removing_replicas.len());
+            for r in &state.removing_replicas {
+                w.i32(*r);
+            }
+            w.tagged();
+        }
+        w.tagged();
+    }
+    w.tagged();
+    Ok(w.finish())
 }
 
 #[cfg(test)]

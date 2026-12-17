@@ -19,6 +19,9 @@ pub const INVALID_SESSION_TIMEOUT: i16 = 26;
 pub const REBALANCE_IN_PROGRESS: i16 = 27;
 pub const GROUP_ID_NOT_FOUND: i16 = 69;
 pub const NON_EMPTY_GROUP: i16 = 68;
+pub const GROUP_SUBSCRIBED_TO_TOPIC: i16 = 86;
+pub const FENCED_MEMBER_EPOCH: i16 = 110;
+pub const UNSUPPORTED_ASSIGNOR: i16 = 111;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupState {
@@ -194,8 +197,222 @@ pub struct GroupDescription {
     pub members: Vec<MemberDescription>,
 }
 
+// ---------------------------------------------------------------------------
+// KIP-848 Next-Gen Consumer Group Protocol state & types
+// ---------------------------------------------------------------------------
+
+pub const KIP848_DEFAULT_HEARTBEAT_INTERVAL_MS: i32 = 5_000;
+pub const KIP848_DEFAULT_SESSION_TIMEOUT_MS: i32 = 45_000;
+
+#[derive(Clone, Debug)]
+pub struct ConsumerGroupHeartbeatRequest {
+    pub group_id: String,
+    pub member_id: String,
+    pub member_epoch: i32,
+    pub instance_id: Option<String>,
+    pub rack_id: Option<String>,
+    pub client_id: String,
+    pub client_host: String,
+    pub rebalance_timeout_ms: i32,
+    pub subscribed_topic_names: Option<Vec<String>>,
+    pub server_assignor: Option<String>,
+    /// Partitions currently reported as owned by the member (`topic_id -> partitions`).
+    pub owned_topic_partitions: Option<Vec<([u8; 16], Vec<i32>)>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ConsumerGroupHeartbeatOutcome {
+    pub error: i16,
+    pub error_message: Option<String>,
+    pub member_id: Option<String>,
+    pub member_epoch: i32,
+    pub heartbeat_interval_ms: i32,
+    /// `Some(map)` when an assignment is returned (`topic_name -> sorted partitions`).
+    pub assignment: Option<BTreeMap<String, Vec<i32>>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConsumerGroupMemberDescription {
+    pub member_id: String,
+    pub instance_id: Option<String>,
+    pub rack_id: Option<String>,
+    pub member_epoch: i32,
+    pub client_id: String,
+    pub client_host: String,
+    pub subscribed_topic_names: Vec<String>,
+    pub current_assignment: BTreeMap<String, Vec<i32>>,
+    pub target_assignment: BTreeMap<String, Vec<i32>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConsumerGroupDescription {
+    pub error: i16,
+    pub error_message: Option<String>,
+    pub group_id: String,
+    pub state: &'static str,
+    pub group_epoch: i32,
+    pub assignment_epoch: i32,
+    pub assignor_name: String,
+    pub members: Vec<ConsumerGroupMemberDescription>,
+}
+
+struct ConsumerMember {
+    member_id: String,
+    instance_id: Option<String>,
+    rack_id: Option<String>,
+    client_id: String,
+    client_host: String,
+    member_epoch: i32,
+    rebalance_timeout_ms: i32,
+    subscribed_topics: Vec<String>,
+    current_assignment: BTreeMap<String, Vec<i32>>,
+    last_hb: Instant,
+}
+
+struct ConsumerGroup {
+    group_id: String,
+    group_epoch: i32,
+    assignment_epoch: i32,
+    assignor: String,
+    members: BTreeMap<String, ConsumerMember>,
+    target_assignment: HashMap<String, BTreeMap<String, Vec<i32>>>,
+}
+
+impl ConsumerGroup {
+    fn new(group_id: &str) -> Self {
+        Self {
+            group_id: group_id.to_string(),
+            group_epoch: 0,
+            assignment_epoch: 0,
+            assignor: "uniform".to_string(),
+            members: BTreeMap::new(),
+            target_assignment: HashMap::new(),
+        }
+    }
+
+    fn state(&self) -> &'static str {
+        if self.members.is_empty() {
+            return "Empty";
+        }
+        let all_reconciled = self.members.iter().all(|(mid, m)| {
+            let target = self.target_assignment.get(mid);
+            let target_matches = match target {
+                Some(t) => &m.current_assignment == t,
+                None => m.current_assignment.is_empty(),
+            };
+            target_matches && m.member_epoch == self.group_epoch
+        });
+        if all_reconciled {
+            "Stable"
+        } else {
+            "Reconciling"
+        }
+    }
+
+    /// Recompute server-side uniform/range target assignment across all current members.
+    fn recompute_target_assignment(&mut self, topic_partitions: &BTreeMap<String, Vec<i32>>) {
+        let mut next_target: HashMap<String, BTreeMap<String, Vec<i32>>> = HashMap::new();
+        for mid in self.members.keys() {
+            next_target.insert(mid.clone(), BTreeMap::new());
+        }
+
+        // Collect all subscribed topics -> sorted list of subscribed member IDs.
+        let mut subs_by_topic: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (mid, m) in &self.members {
+            for t in &m.subscribed_topics {
+                subs_by_topic.entry(t.clone()).or_default().push(mid.clone());
+            }
+        }
+
+        for (topic, mut subscribers) in subs_by_topic {
+            subscribers.sort();
+            subscribers.dedup();
+            if subscribers.is_empty() {
+                continue;
+            }
+            let parts = topic_partitions
+                .get(&topic)
+                .cloned()
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| vec![0]);
+
+            // Balanced round-robin assignment across subscribers.
+            for (idx, part) in parts.into_iter().enumerate() {
+                let owner = &subscribers[idx % subscribers.len()];
+                next_target
+                    .entry(owner.clone())
+                    .or_default()
+                    .entry(topic.clone())
+                    .or_default()
+                    .push(part);
+            }
+        }
+
+        // Sort partitions per topic for deterministic comparison.
+        for topic_map in next_target.values_mut() {
+            for parts in topic_map.values_mut() {
+                parts.sort();
+            }
+        }
+
+        self.target_assignment = next_target;
+        self.assignment_epoch = self.group_epoch;
+    }
+
+    /// Cooperatively reconcile `member_id`'s current assignment toward its target assignment:
+    /// - Revoke any partition not in its target assignment.
+    /// - Assign any partition in its target assignment that is NOT currently held by another member.
+    /// - Advance `member_epoch` to `group_epoch` once its current assignment matches target.
+    fn reconcile_member(&mut self, member_id: &str) -> BTreeMap<String, Vec<i32>> {
+        let mut owned_by_others: std::collections::HashSet<(String, i32)> =
+            std::collections::HashSet::new();
+        for (other_id, other) in &self.members {
+            if other_id == member_id {
+                continue;
+            }
+            for (t, ps) in &other.current_assignment {
+                for &p in ps {
+                    owned_by_others.insert((t.clone(), p));
+                }
+            }
+        }
+
+        let target = self
+            .target_assignment
+            .get(member_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut next_current: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+        for (topic, target_parts) in &target {
+            let mut granted = Vec::new();
+            for &p in target_parts {
+                if !owned_by_others.contains(&(topic.clone(), p)) {
+                    granted.push(p);
+                }
+            }
+            if !granted.is_empty() {
+                granted.sort();
+                next_current.insert(topic.clone(), granted);
+            }
+        }
+
+        if let Some(m) = self.members.get_mut(member_id) {
+            m.current_assignment = next_current.clone();
+            if next_current == target {
+                m.member_epoch = self.group_epoch;
+            } else if m.member_epoch == 0 {
+                // Newly joined member waiting on another member to revoke still gets a positive epoch.
+                m.member_epoch = self.group_epoch.max(1);
+            }
+        }
+        next_current
+    }
+}
+
 pub struct GroupCoordinator {
     groups: Mutex<HashMap<String, Group>>,
+    consumer_groups: Mutex<HashMap<String, ConsumerGroup>>,
     initial_delay: Duration,
     seq: std::sync::atomic::AtomicU64,
 }
@@ -204,6 +421,7 @@ impl GroupCoordinator {
     pub fn new(initial_delay: Duration) -> Arc<Self> {
         let c = Arc::new(GroupCoordinator {
             groups: Mutex::new(HashMap::new()),
+            consumer_groups: Mutex::new(HashMap::new()),
             initial_delay,
             seq: std::sync::atomic::AtomicU64::new(1),
         });
@@ -709,6 +927,295 @@ impl GroupCoordinator {
             .unwrap_or_default();
         v.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         v
+    }
+
+    /// Delete committed offsets for specific topic-partitions of a group (Kafka OffsetDelete, ApiKey 47).
+    pub fn delete_offsets(
+        &self,
+        group_id: &str,
+        topics: &[(String, Vec<i32>)],
+    ) -> (i16, Vec<(String, Vec<(i32, i16)>)>) {
+        if group_id.is_empty() {
+            return (INVALID_GROUP_ID, vec![]);
+        }
+
+        // Check if an active KIP-848 consumer group has members subscribed to any requested topic.
+        let kip848_subscribed: std::collections::HashSet<String> = {
+            let cgroups = self.consumer_groups.lock().unwrap();
+            cgroups
+                .get(group_id)
+                .map(|cg| {
+                    cg.members
+                        .values()
+                        .flat_map(|m| m.subscribed_topics.iter().cloned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let mut groups = self.groups.lock().unwrap();
+        let g = match groups.get_mut(group_id) {
+            Some(g) if g.state != GroupState::Dead => g,
+            _ => return (GROUP_ID_NOT_FOUND, vec![]),
+        };
+        if !g.members.is_empty() {
+            return (NON_EMPTY_GROUP, vec![]);
+        }
+
+        let mut results = Vec::with_capacity(topics.len());
+        for (topic, parts) in topics {
+            let mut pres = Vec::with_capacity(parts.len());
+            let subscribed = kip848_subscribed.contains(topic);
+            for &p in parts {
+                if subscribed {
+                    pres.push((p, GROUP_SUBSCRIBED_TO_TOPIC));
+                } else {
+                    g.offsets.remove(&(topic.clone(), p));
+                    pres.push((p, NONE));
+                }
+            }
+            results.push((topic.clone(), pres));
+        }
+        (NONE, results)
+    }
+
+    // ---------------- KIP-848 ConsumerGroupHeartbeat / Describe ----------------
+
+    pub fn consumer_group_heartbeat(
+        &self,
+        req: ConsumerGroupHeartbeatRequest,
+        topic_partitions: &BTreeMap<String, Vec<i32>>,
+        topic_id_to_name: &HashMap<[u8; 16], String>,
+    ) -> ConsumerGroupHeartbeatOutcome {
+        if req.group_id.is_empty() {
+            return ConsumerGroupHeartbeatOutcome {
+                error: INVALID_GROUP_ID,
+                error_message: Some("Group ID must not be empty".to_string()),
+                ..Default::default()
+            };
+        }
+        if let Some(ref assignor) = req.server_assignor {
+            if !assignor.is_empty() && assignor != "uniform" && assignor != "range" {
+                return ConsumerGroupHeartbeatOutcome {
+                    error: UNSUPPORTED_ASSIGNOR,
+                    error_message: Some(format!("Unsupported server assignor: {assignor}")),
+                    ..Default::default()
+                };
+            }
+        }
+
+        let mut cgroups = self.consumer_groups.lock().unwrap();
+        let now = Instant::now();
+
+        // Leaving the group (member_epoch == -1 or -2)
+        if req.member_epoch == -1 || req.member_epoch == -2 {
+            let cg = match cgroups.get_mut(&req.group_id) {
+                Some(g) => g,
+                None => {
+                    return ConsumerGroupHeartbeatOutcome {
+                        error: UNKNOWN_MEMBER_ID,
+                        error_message: Some("Group not found".to_string()),
+                        member_id: Some(req.member_id),
+                        member_epoch: -1,
+                        heartbeat_interval_ms: KIP848_DEFAULT_HEARTBEAT_INTERVAL_MS,
+                        assignment: None,
+                    };
+                }
+            };
+            if cg.members.remove(&req.member_id).is_none() {
+                return ConsumerGroupHeartbeatOutcome {
+                    error: UNKNOWN_MEMBER_ID,
+                    error_message: Some(format!("Unknown member '{}'", req.member_id)),
+                    member_id: Some(req.member_id),
+                    member_epoch: -1,
+                    heartbeat_interval_ms: KIP848_DEFAULT_HEARTBEAT_INTERVAL_MS,
+                    assignment: None,
+                };
+            }
+            cg.group_epoch += 1;
+            cg.recompute_target_assignment(topic_partitions);
+            return ConsumerGroupHeartbeatOutcome {
+                error: NONE,
+                error_message: None,
+                member_id: Some(req.member_id),
+                member_epoch: -1,
+                heartbeat_interval_ms: KIP848_DEFAULT_HEARTBEAT_INTERVAL_MS,
+                assignment: None,
+            };
+        }
+
+        let cg = cgroups
+            .entry(req.group_id.clone())
+            .or_insert_with(|| ConsumerGroup::new(&req.group_id));
+
+        if let Some(ref assignor) = req.server_assignor {
+            if !assignor.is_empty() {
+                cg.assignor = assignor.clone();
+            }
+        }
+
+        // Joining the group (member_epoch == 0)
+        if req.member_epoch == 0 {
+            let member_id = if req.member_id.is_empty() {
+                self.new_member_id(&req.client_id)
+            } else {
+                req.member_id.clone()
+            };
+            let mut subs = req.subscribed_topic_names.unwrap_or_default();
+            subs.sort();
+            subs.dedup();
+            let rebalance_timeout_ms = if req.rebalance_timeout_ms > 0 {
+                req.rebalance_timeout_ms
+            } else {
+                KIP848_DEFAULT_SESSION_TIMEOUT_MS
+            };
+            cg.members.insert(
+                member_id.clone(),
+                ConsumerMember {
+                    member_id: member_id.clone(),
+                    instance_id: req.instance_id,
+                    rack_id: req.rack_id,
+                    client_id: req.client_id,
+                    client_host: req.client_host,
+                    member_epoch: 0,
+                    rebalance_timeout_ms,
+                    subscribed_topics: subs,
+                    current_assignment: BTreeMap::new(),
+                    last_hb: now,
+                },
+            );
+            cg.group_epoch += 1;
+            cg.recompute_target_assignment(topic_partitions);
+            let assignment = cg.reconcile_member(&member_id);
+            let final_epoch = cg.members.get(&member_id).map_or(cg.group_epoch, |m| m.member_epoch);
+            return ConsumerGroupHeartbeatOutcome {
+                error: NONE,
+                error_message: None,
+                member_id: Some(member_id),
+                member_epoch: final_epoch,
+                heartbeat_interval_ms: KIP848_DEFAULT_HEARTBEAT_INTERVAL_MS,
+                assignment: Some(assignment),
+            };
+        }
+
+        // Steady-state heartbeat (member_epoch > 0)
+        let mut needs_recompute = false;
+        {
+            let m = match cg.members.get_mut(&req.member_id) {
+                Some(m) => m,
+                None => {
+                    return ConsumerGroupHeartbeatOutcome {
+                        error: UNKNOWN_MEMBER_ID,
+                        error_message: Some(format!("Unknown member '{}'", req.member_id)),
+                        member_id: Some(req.member_id),
+                        member_epoch: -1,
+                        heartbeat_interval_ms: KIP848_DEFAULT_HEARTBEAT_INTERVAL_MS,
+                        assignment: None,
+                    };
+                }
+            };
+            if req.member_epoch != m.member_epoch {
+                return ConsumerGroupHeartbeatOutcome {
+                    error: FENCED_MEMBER_EPOCH,
+                    error_message: Some(format!(
+                        "Member epoch {} does not match expected {}",
+                        req.member_epoch, m.member_epoch
+                    )),
+                    member_id: Some(req.member_id),
+                    member_epoch: m.member_epoch,
+                    heartbeat_interval_ms: KIP848_DEFAULT_HEARTBEAT_INTERVAL_MS,
+                    assignment: None,
+                };
+            }
+            m.last_hb = now;
+            if req.rebalance_timeout_ms > 0 {
+                m.rebalance_timeout_ms = req.rebalance_timeout_ms;
+            }
+            if let Some(mut new_subs) = req.subscribed_topic_names {
+                new_subs.sort();
+                new_subs.dedup();
+                if new_subs != m.subscribed_topics {
+                    m.subscribed_topics = new_subs;
+                    needs_recompute = true;
+                }
+            }
+            if let Some(owned) = req.owned_topic_partitions {
+                let mut owned_map: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+                for (tid, mut ps) in owned {
+                    if let Some(tname) = topic_id_to_name.get(&tid) {
+                        ps.sort();
+                        owned_map.insert(tname.clone(), ps);
+                    }
+                }
+                m.current_assignment = owned_map;
+            }
+        }
+
+        if needs_recompute {
+            cg.group_epoch += 1;
+            cg.recompute_target_assignment(topic_partitions);
+        }
+
+        let assignment = cg.reconcile_member(&req.member_id);
+        let final_epoch = cg
+            .members
+            .get(&req.member_id)
+            .map_or(cg.group_epoch, |m| m.member_epoch);
+        ConsumerGroupHeartbeatOutcome {
+            error: NONE,
+            error_message: None,
+            member_id: Some(req.member_id),
+            member_epoch: final_epoch,
+            heartbeat_interval_ms: KIP848_DEFAULT_HEARTBEAT_INTERVAL_MS,
+            assignment: Some(assignment),
+        }
+    }
+
+    pub fn describe_consumer_group(&self, group_id: &str) -> ConsumerGroupDescription {
+        let cgroups = self.consumer_groups.lock().unwrap();
+        match cgroups.get(group_id) {
+            None => ConsumerGroupDescription {
+                error: GROUP_ID_NOT_FOUND,
+                error_message: Some(format!("Consumer group '{group_id}' not found")),
+                group_id: group_id.to_string(),
+                state: "Dead",
+                group_epoch: 0,
+                assignment_epoch: 0,
+                assignor_name: String::new(),
+                members: vec![],
+            },
+            Some(cg) => {
+                let members = cg
+                    .members
+                    .values()
+                    .map(|m| ConsumerGroupMemberDescription {
+                        member_id: m.member_id.clone(),
+                        instance_id: m.instance_id.clone(),
+                        rack_id: m.rack_id.clone(),
+                        member_epoch: m.member_epoch,
+                        client_id: m.client_id.clone(),
+                        client_host: m.client_host.clone(),
+                        subscribed_topic_names: m.subscribed_topics.clone(),
+                        current_assignment: m.current_assignment.clone(),
+                        target_assignment: cg
+                            .target_assignment
+                            .get(&m.member_id)
+                            .cloned()
+                            .unwrap_or_default(),
+                    })
+                    .collect();
+                ConsumerGroupDescription {
+                    error: NONE,
+                    error_message: None,
+                    group_id: cg.group_id.clone(),
+                    state: cg.state(),
+                    group_epoch: cg.group_epoch,
+                    assignment_epoch: cg.assignment_epoch,
+                    assignor_name: cg.assignor.clone(),
+                    members,
+                }
+            }
+        }
     }
 
     pub fn group_state(&self, group_id: &str) -> Option<GroupState> {

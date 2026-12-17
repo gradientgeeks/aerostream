@@ -2,9 +2,10 @@
 //! FindCoordinator(10), JoinGroup(11), Heartbeat(12), LeaveGroup(13), SyncGroup(14),
 //! OffsetCommit(8), OffsetFetch(9), DescribeGroups(15), ListGroups(16), DeleteGroups(42).
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use super::admin::AdminState;
+use super::admin::{topic_uuid, AdminState};
 use super::codec::{CodecResult, Rd, Wr};
 use super::groups::*;
 
@@ -29,6 +30,9 @@ pub async fn handle(st: &Arc<AdminState>, api: i16, v: i16, rd: &mut Rd<'_>, cli
         15 => describe_groups(st, v, rd),
         16 => list_groups(st, v, rd),
         42 => delete_groups(st, v, rd),
+        47 => offset_delete(st, v, rd),
+        68 => consumer_group_heartbeat(st, v, rd, client_id).await,
+        69 => consumer_group_describe(st, v, rd),
         _ => Err(format!("group_api: unsupported api {api}")),
     }
 }
@@ -486,6 +490,256 @@ fn delete_groups(st: &Arc<AdminState>, _v: i16, rd: &mut Rd<'_>) -> CodecResult<
     for id in &ids {
         let e = if st.is_coordinator(id) { st.groups.delete_group(id) } else { NOT_COORD };
         w.str(id).i16(e).tagged();
+    }
+    w.tagged();
+    Ok(w.finish())
+}
+
+// ---------------------------------------------------------------------------
+// OffsetDelete (ApiKey 47, v0)
+// ---------------------------------------------------------------------------
+
+fn offset_delete(st: &Arc<AdminState>, _v: i16, rd: &mut Rd<'_>) -> CodecResult<Vec<u8>> {
+    let group_id = rd.str()?;
+    let mut topics = Vec::new();
+    for _ in 0..rd.arr()? {
+        let name = rd.str()?;
+        let mut parts = Vec::new();
+        for _ in 0..rd.arr()? {
+            parts.push(rd.i32()?);
+            rd.tagged()?;
+        }
+        rd.tagged()?;
+        topics.push((name, parts));
+    }
+    rd.tagged()?;
+
+    let (top_err, results) = if !st.is_coordinator(&group_id) {
+        (NOT_COORD, vec![])
+    } else {
+        st.groups.delete_offsets(&group_id, &topics)
+    };
+
+    let mut w = Wr::new(rd.flex);
+    w.i16(top_err).i32(0); // error_code, throttle_time_ms
+    w.arr(results.len());
+    for (name, parts) in &results {
+        w.str(name).arr(parts.len());
+        for (p, err) in parts {
+            w.i32(*p).i16(*err).tagged();
+        }
+        w.tagged();
+    }
+    w.tagged();
+    Ok(w.finish())
+}
+
+// ---------------------------------------------------------------------------
+// KIP-848 ConsumerGroupHeartbeat (ApiKey 68, v0)
+// ---------------------------------------------------------------------------
+
+async fn consumer_group_heartbeat(
+    st: &Arc<AdminState>,
+    _v: i16,
+    rd: &mut Rd<'_>,
+    client_id: &str,
+) -> CodecResult<Vec<u8>> {
+    let group_id = rd.str()?;
+    let member_id = rd.str()?;
+    let member_epoch = rd.i32()?;
+    let instance_id = rd.nstr()?;
+    let rack_id = rd.nstr()?;
+    let rebalance_timeout_ms = rd.i32()?;
+    let subscribed_topic_names = match rd.narr()? {
+        None => None,
+        Some(n) => {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(rd.str()?);
+            }
+            Some(v)
+        }
+    };
+    let server_assignor = rd.nstr()?;
+    let owned_topic_partitions = match rd.narr()? {
+        None => None,
+        Some(n) => {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                let tid = rd.uuid()?;
+                let mut ps = Vec::new();
+                for _ in 0..rd.arr()? {
+                    ps.push(rd.i32()?);
+                }
+                rd.tagged()?;
+                v.push((tid, ps));
+            }
+            Some(v)
+        }
+    };
+    rd.tagged()?;
+
+    st.ensure_fresh().await;
+    let snap = st.topo.snapshot();
+
+    // Build topic -> partitions map & reverse topic_id -> topic_name map from topology + local logs + subscriptions.
+    let mut topic_partitions: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+    for (tname, ti) in &snap.topics {
+        let mut ps: Vec<i32> = ti.partitions.keys().copied().collect();
+        ps.sort();
+        if !ps.is_empty() {
+            topic_partitions.insert(tname.clone(), ps);
+        }
+    }
+    for (tname, pid, _) in st.log_manager.get_all_offsets().await {
+        let entry = topic_partitions.entry(tname).or_default();
+        if !entry.contains(&(pid as i32)) {
+            entry.push(pid as i32);
+            entry.sort();
+        }
+    }
+    if let Some(ref subs) = subscribed_topic_names {
+        for t in subs {
+            topic_partitions.entry(t.clone()).or_insert_with(|| vec![0]);
+        }
+    }
+
+    let mut topic_id_to_name: HashMap<[u8; 16], String> = HashMap::new();
+    for tname in topic_partitions.keys() {
+        topic_id_to_name.insert(topic_uuid(tname), tname.clone());
+    }
+
+    let outcome = if !st.is_coordinator(&group_id) {
+        ConsumerGroupHeartbeatOutcome {
+            error: NOT_COORD,
+            error_message: Some("Not coordinator for group".to_string()),
+            member_id: if member_id.is_empty() { None } else { Some(member_id) },
+            member_epoch,
+            heartbeat_interval_ms: KIP848_DEFAULT_HEARTBEAT_INTERVAL_MS,
+            assignment: None,
+        }
+    } else {
+        st.groups.consumer_group_heartbeat(
+            ConsumerGroupHeartbeatRequest {
+                group_id,
+                member_id,
+                member_epoch,
+                instance_id,
+                rack_id,
+                client_id: client_id.to_string(),
+                client_host: "/unknown".to_string(),
+                rebalance_timeout_ms,
+                subscribed_topic_names,
+                server_assignor,
+                owned_topic_partitions,
+            },
+            &topic_partitions,
+            &topic_id_to_name,
+        )
+    };
+
+    let mut w = Wr::new(rd.flex);
+    w.i32(0) // throttle_time_ms
+        .i16(outcome.error)
+        .nstr(outcome.error_message.as_deref())
+        .nstr(outcome.member_id.as_deref())
+        .i32(outcome.member_epoch)
+        .i32(outcome.heartbeat_interval_ms);
+    match &outcome.assignment {
+        None => {
+            w.i8(-1); // null assignment struct
+        }
+        Some(asg) => {
+            w.i8(1); // present assignment struct
+            w.arr(asg.len());
+            for (tname, ps) in asg {
+                w.uuid(&topic_uuid(tname)).arr(ps.len());
+                for p in ps {
+                    w.i32(*p);
+                }
+                w.tagged();
+            }
+            w.tagged();
+        }
+    }
+    w.tagged();
+    Ok(w.finish())
+}
+
+// ---------------------------------------------------------------------------
+// KIP-848 ConsumerGroupDescribe (ApiKey 69, v0)
+// ---------------------------------------------------------------------------
+
+fn consumer_group_describe(st: &Arc<AdminState>, _v: i16, rd: &mut Rd<'_>) -> CodecResult<Vec<u8>> {
+    let mut ids = Vec::new();
+    for _ in 0..rd.arr()? {
+        ids.push(rd.str()?);
+    }
+    let _include_authz = rd.bool()?;
+    rd.tagged()?;
+
+    let mut w = Wr::new(rd.flex);
+    w.i32(0); // throttle_time_ms
+    w.arr(ids.len());
+    for id in &ids {
+        if !st.is_coordinator(id) {
+            w.i16(NOT_COORD)
+                .nstr(Some("Not coordinator for group"))
+                .str(id)
+                .str("Dead")
+                .i32(0)
+                .i32(0)
+                .str("")
+                .arr(0)
+                .i32(i32::MIN)
+                .tagged();
+            continue;
+        }
+        let d = st.groups.describe_consumer_group(id);
+        w.i16(d.error)
+            .nstr(d.error_message.as_deref())
+            .str(&d.group_id)
+            .str(d.state)
+            .i32(d.group_epoch)
+            .i32(d.assignment_epoch)
+            .str(&d.assignor_name)
+            .arr(d.members.len());
+        for m in &d.members {
+            w.str(&m.member_id)
+                .nstr(m.instance_id.as_deref())
+                .nstr(m.rack_id.as_deref())
+                .i32(m.member_epoch)
+                .str(&m.client_id)
+                .str(&m.client_host)
+                .arr(m.subscribed_topic_names.len());
+            for t in &m.subscribed_topic_names {
+                w.str(t);
+            }
+            w.nstr(None); // subscribed_topic_regex
+            // current assignment
+            w.arr(m.current_assignment.len());
+            for (t, ps) in &m.current_assignment {
+                w.uuid(&topic_uuid(t)).str(t).arr(ps.len());
+                for p in ps {
+                    w.i32(*p);
+                }
+                w.tagged();
+            }
+            w.tagged();
+            // target assignment
+            w.arr(m.target_assignment.len());
+            for (t, ps) in &m.target_assignment {
+                w.uuid(&topic_uuid(t)).str(t).arr(ps.len());
+                for p in ps {
+                    w.i32(*p);
+                }
+                w.tagged();
+            }
+            w.tagged();
+            w.tagged(); // member tagged fields
+        }
+        w.i32(i32::MIN); // authorized_operations
+        w.tagged(); // group tagged fields
     }
     w.tagged();
     Ok(w.finish())

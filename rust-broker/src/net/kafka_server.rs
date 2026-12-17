@@ -916,6 +916,7 @@ pub(crate) async fn handle_fetch_with_topo(
                     (*partition_index, *fetch_offset, *partition_max_bytes);
                 let mut high_watermark = 0i64;
                 let mut last_stable_offset = 0i64;
+                let mut log_start_offset = 0i64;
                 let mut aborted: Option<Vec<(i64, i64)>> = None;
                 let mut record_set = Vec::new();
                 let mut error_code = 0i16;
@@ -945,7 +946,7 @@ pub(crate) async fn handle_fetch_with_topo(
                     (_, e) if e != 0 => {}
                     (Some(part_log), _) => {
                         // The partition lock covers only in-memory state and the index lookup; file reads happen after.
-                        let (hw, lso, aborted_txns, read_spec) = {
+                        let (hw, lso, lstart, out_of_range, aborted_txns, read_spec) = {
                             let mut guard = part_log.lock().await;
                             if let Some(ref info) = topo.partition(topic_name, partition_index) {
                                 if info.leader == my_id {
@@ -961,29 +962,44 @@ pub(crate) async fn handle_fetch_with_topo(
                             let mut upper_bound = view.upper_bound;
                             let mut hw = view.high_watermark;
                             let mut lso = view.last_stable_offset;
+                            let lstart = guard.effective_log_start_offset() as i64;
                             if let Some(cap) = hw_cap {
                                 hw = hw.min(cap);
                                 lso = lso.min(cap);
                                 upper_bound = upper_bound.min(cap);
                             }
 
+                            // Kafka Fetch offset validation: return OFFSET_OUT_OF_RANGE (1) when
+                            // fetch_offset < log_start_offset or fetch_offset > high_watermark.
+                            // Fetching at fetch_offset == high_watermark is valid and enters long-poll.
+                            let max_valid_offset = if replica_id >= 0 {
+                                guard.next_offset as i64
+                            } else {
+                                hw
+                            };
+                            let out_of_range = preferred_replica < 0
+                                && (fetch_offset < lstart || fetch_offset > max_valid_offset);
+
                             // The first partition with data always returns at least one entry (KIP-74).
                             let budget = if total_bytes == 0 { partition_max_bytes.max(1) as u64 } else { remaining.min(partition_max_bytes.max(0) as u64) };
-                            let spec = if preferred_replica < 0 && fetch_offset >= 0 && fetch_offset < upper_bound && budget > 0 {
+                            let spec = if !out_of_range && preferred_replica < 0 && fetch_offset >= lstart && fetch_offset < upper_bound && budget > 0 {
                                 let max_read = budget.min(32 * 1024 * 1024) as u32;
                                 guard.read_range(fetch_offset as u64, upper_bound as u64, max_read).ok().flatten()
                             } else {
                                 None
                             };
 
-                            (hw, lso, view.aborted, spec)
+                            (hw, lso, lstart, out_of_range, view.aborted, spec)
                         };
 
                         high_watermark = hw;
                         last_stable_offset = lso;
+                        log_start_offset = lstart;
                         aborted = aborted_txns;
 
-                        if let Some((file, position, len, first_len)) = read_spec {
+                        if out_of_range {
+                            error_code = 1; // OFFSET_OUT_OF_RANGE
+                        } else if let Some((file, position, len, first_len)) = read_spec {
                             use std::os::unix::fs::FileExt;
                             let mut raw = vec![0u8; len as usize];
                             if file.read_exact_at(&mut raw, position).is_ok() {
@@ -1006,7 +1022,7 @@ pub(crate) async fn handle_fetch_with_topo(
                 total_bytes += record_set.len();
                 remaining = remaining.saturating_sub(record_set.len() as u64);
                 must_answer |= error_code != 0 || preferred_replica >= 0;
-                part_results.push((partition_index, error_code, high_watermark, last_stable_offset, aborted, record_set, preferred_replica));
+                part_results.push((partition_index, error_code, high_watermark, last_stable_offset, log_start_offset, aborted, record_set, preferred_replica));
             }
 
             topic_results.push((topic_name.clone(), part_results));
@@ -1050,7 +1066,7 @@ pub(crate) async fn handle_fetch_with_topo(
         let served: usize = topic_results
             .iter()
             .flat_map(|(_, parts)| parts.iter())
-            .map(|(_, _, _, _, _, r, _)| r.len())
+            .map(|(_, _, _, _, _, _, r, _)| r.len())
             .sum();
         let t = quota::manager().record(quota::Metric::Fetch, &ctx.user, &ctx.client_id, served as f64);
         throttle_ms = throttle_ms.max(t);
@@ -1078,12 +1094,12 @@ pub(crate) async fn handle_fetch_with_topo(
         for (topic, parts) in topic_results {
             w.str(&topic);
             w.arr(parts.len());
-            for (part_idx, err_code, hw, lso, aborted, records, preferred) in parts {
+            for (part_idx, err_code, hw, lso, lstart, aborted, records, preferred) in parts {
                 w.i32(part_idx);
                 w.i16(err_code);
                 w.i64(hw);
                 w.i64(lso);
-                w.i64(0); // LogStartOffset
+                w.i64(lstart); // LogStartOffset
                 match aborted {
                     None => {
                         w.null_arr();
@@ -1110,7 +1126,7 @@ pub(crate) async fn handle_fetch_with_topo(
         for (topic, parts) in topic_results {
             put_kafka_string(&mut buf, Some(&topic));
             buf.put_i32(parts.len() as i32);
-            for (part_idx, err_code, hw, lso, aborted, records, preferred) in parts {
+            for (part_idx, err_code, hw, lso, lstart, aborted, records, preferred) in parts {
                 buf.put_i32(part_idx);
                 buf.put_i16(err_code);
                 buf.put_i64(hw);
@@ -1118,7 +1134,7 @@ pub(crate) async fn handle_fetch_with_topo(
                     buf.put_i64(lso); // LastStableOffset
                 }
                 if api_version >= 5 {
-                    buf.put_i64(0); // LogStartOffset
+                    buf.put_i64(lstart); // LogStartOffset
                 }
                 if api_version >= 4 {
                     match aborted {
@@ -1310,8 +1326,9 @@ mod tests {
             keys.push(cursor.get_i16());
             cursor.advance(4); // min/max version
         }
-        // Transactions (22/24/25/26/28), share groups (76-79), and SASL (17/36) are advertised.
-        for k in [17i16, 22, 24, 25, 26, 28, 36, 76, 77, 78, 79] {
+        // Transactions (22/24/25/26/28), share groups (76-79), SASL (17/36),
+        // KIP-848 (68/69), DeleteRecords (21), Reassignments (45/46), and OffsetDelete (47) are advertised.
+        for k in [17i16, 21, 22, 24, 25, 26, 28, 36, 45, 46, 47, 68, 69, 76, 77, 78, 79] {
             assert!(keys.contains(&k), "missing api key {}", k);
         }
     }
@@ -2225,5 +2242,57 @@ mod topology_tests {
         c.advance(4 + 4);
         assert_eq!(c.get_i16(), 0);
         assert_eq!(c.get_i64(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_returns_offset_out_of_range_below_lso_or_above_hw_and_keeps_long_poll_at_hw() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_mgr = Arc::new(LogManager::new(dir.path(), 1));
+        {
+            let p = log_mgr.get_partition("oor", 0).await.unwrap();
+            let mut g = p.lock().await;
+            for i in 0..4u8 {
+                g.append(&[i; 16]).unwrap();
+            }
+            // Advance log_start_offset to 2 (simulating DeleteRecords(offset=2))
+            assert_eq!(g.delete_records_before(2).unwrap(), 2);
+            assert_eq!(g.high_watermark, 4);
+        }
+
+        let topo = TopologyCache::default();
+
+        // 1. fetch_offset < log_start_offset (1 < 2) -> OFFSET_OUT_OF_RANGE (1)
+        let r = do_fetch(1, &topo, &log_mgr, &fetch_v11("", -1, "oor", 0, 1)).await;
+        let (err, hw, _, len) = parse_fetch_v11(&r);
+        assert_eq!(err, 1, "offset below log_start_offset must return OFFSET_OUT_OF_RANGE");
+        assert_eq!(hw, 4);
+        assert_eq!(len, 0);
+
+        // 2. fetch_offset > high_watermark (5 > 4) -> OFFSET_OUT_OF_RANGE (1)
+        let r = do_fetch(1, &topo, &log_mgr, &fetch_v11("", -1, "oor", 0, 5)).await;
+        let (err, hw, _, len) = parse_fetch_v11(&r);
+        assert_eq!(err, 1, "offset strictly above high_watermark must return OFFSET_OUT_OF_RANGE");
+        assert_eq!(hw, 4);
+        assert_eq!(len, 0);
+
+        // 3. fetch_offset == log_start_offset (2) -> succeeds with records
+        let r = do_fetch(1, &topo, &log_mgr, &fetch_v11("", -1, "oor", 0, 2)).await;
+        let (err, hw, _, len) = parse_fetch_v11(&r);
+        assert_eq!(err, 0);
+        assert_eq!(hw, 4);
+        assert!(len > 0);
+
+        // 4. fetch_offset == high_watermark (4) -> valid (error 0, empty after max_wait_ms long-poll)
+        let start = std::time::Instant::now();
+        let r = do_fetch(1, &topo, &log_mgr, &fetch_v11("", -1, "oor", 0, 4)).await;
+        let elapsed = start.elapsed();
+        let (err, hw, _, len) = parse_fetch_v11(&r);
+        assert_eq!(err, 0, "fetching at high_watermark must not be OFFSET_OUT_OF_RANGE");
+        assert_eq!(hw, 4);
+        assert_eq!(len, 0);
+        assert!(
+            elapsed >= std::time::Duration::from_millis(50),
+            "fetching at high_watermark should preserve long-poll wait, elapsed={elapsed:?}"
+        );
     }
 }
