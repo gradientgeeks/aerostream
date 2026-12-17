@@ -20,16 +20,31 @@ const (
 type CompatibilityLevel string
 
 const (
-	BACKWARD CompatibilityLevel = "BACKWARD"
-	FORWARD  CompatibilityLevel = "FORWARD"
-	FULL     CompatibilityLevel = "FULL"
-	NONE     CompatibilityLevel = "NONE"
+	BACKWARD            CompatibilityLevel = "BACKWARD"
+	BACKWARD_TRANSITIVE CompatibilityLevel = "BACKWARD_TRANSITIVE"
+	FORWARD             CompatibilityLevel = "FORWARD"
+	FORWARD_TRANSITIVE  CompatibilityLevel = "FORWARD_TRANSITIVE"
+	FULL                CompatibilityLevel = "FULL"
+	FULL_TRANSITIVE     CompatibilityLevel = "FULL_TRANSITIVE"
+	NONE                CompatibilityLevel = "NONE"
 
 	// Aliases
-	CompatibilityBackward = BACKWARD
-	CompatibilityForward  = FORWARD
-	CompatibilityFull     = FULL
-	CompatibilityNone     = NONE
+	CompatibilityBackward           = BACKWARD
+	CompatibilityBackwardTransitive = BACKWARD_TRANSITIVE
+	CompatibilityForward            = FORWARD
+	CompatibilityForwardTransitive  = FORWARD_TRANSITIVE
+	CompatibilityFull               = FULL
+	CompatibilityFullTransitive     = FULL_TRANSITIVE
+	CompatibilityNone               = NONE
+)
+
+// Mode defines the Schema Registry operational mode (Confluent-compatible).
+type Mode string
+
+const (
+	ModeReadWrite Mode = "READWRITE"
+	ModeReadOnly  Mode = "READONLY"
+	ModeImport    Mode = "IMPORT"
 )
 
 var (
@@ -39,6 +54,8 @@ var (
 	ErrIncompatibleSchema = errors.New("schema is incompatible")
 	ErrInvalidSchema      = errors.New("invalid schema")
 	ErrInvalidCompatLevel = errors.New("invalid compatibility level")
+	ErrInvalidMode        = errors.New("invalid mode")
+	ErrReadOnlyMode       = errors.New("schema registry is in READONLY mode")
 )
 
 // Schema represents a registered schema record.
@@ -99,6 +116,8 @@ type RegistryState struct {
 	GlobalIDCounter int64                         `json:"global_id_counter"`
 	GlobalCompat    CompatibilityLevel            `json:"global_compat"`
 	SubjectCompat   map[string]CompatibilityLevel `json:"subject_compat"`
+	GlobalMode      Mode                          `json:"global_mode,omitempty"`
+	SubjectMode     map[string]Mode               `json:"subject_mode,omitempty"`
 }
 
 // Registry is a thread-safe, Raft-compatible schema registry.
@@ -117,8 +136,15 @@ func NewRegistry() *Registry {
 			GlobalIDCounter: 0,
 			GlobalCompat:    BACKWARD,
 			SubjectCompat:   make(map[string]CompatibilityLevel),
+			GlobalMode:      ModeReadWrite,
+			SubjectMode:     make(map[string]Mode),
 		},
 	}
+}
+
+// SupportedTypes returns the list of supported schema types.
+func (r *Registry) SupportedTypes() []string {
+	return []string{TypeAvro, TypeJSON, TypeProtobuf}
 }
 
 // RegisterSchema validates schema format, dedupes identical schemas, enforces compatibility,
@@ -141,6 +167,10 @@ func (r *Registry) RegisterSchema(subject string, schemaType string, schemaStr s
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.getModeLocked(subject) == ModeReadOnly {
+		return 0, 0, ErrReadOnlyMode
+	}
+
 	// 1. Check if identical schema is already registered under this subject (deduplication)
 	subjectSchemas := r.state.SubjectVersions[subject]
 	for _, s := range subjectSchemas {
@@ -149,21 +179,21 @@ func (r *Registry) RegisterSchema(subject string, schemaType string, schemaStr s
 		}
 	}
 
-	// 2. Compatibility check against latest version
+	// 2. Compatibility check against latest or all prior versions (for *_TRANSITIVE modes)
 	compatLevel := r.getCompatibilityLocked(subject)
 	if len(subjectSchemas) > 0 {
-		latest := subjectSchemas[len(subjectSchemas)-1]
 		newCandidate := &Schema{
 			Subject: subject,
 			Type:    normType,
 			Schema:  canonicalStr,
 		}
-		ok, err := checkCompatibility(compatLevel, latest, newCandidate)
+		ok, err := checkCompatibilitySeries(compatLevel, subjectSchemas, newCandidate)
 		if err != nil {
 			return 0, 0, fmt.Errorf("compatibility check error: %w", err)
 		}
 		if !ok {
-			return 0, 0, fmt.Errorf("%w: schema is not %s compatible with version %d", ErrIncompatibleSchema, compatLevel, latest.Version)
+			latest := subjectSchemas[len(subjectSchemas)-1]
+			return 0, 0, fmt.Errorf("%w: schema is not %s compatible with prior schema(s) (latest version %d)", ErrIncompatibleSchema, compatLevel, latest.Version)
 		}
 	}
 
@@ -176,8 +206,13 @@ func (r *Registry) RegisterSchema(subject string, schemaType string, schemaStr s
 		r.state.SchemaHashToID[hashKey] = schemaID
 	}
 
-	// 4. Assign subject version
-	version = len(subjectSchemas) + 1
+	// 4. Assign monotonically increasing subject version
+	version = 1
+	for _, s := range subjectSchemas {
+		if s.Version >= version {
+			version = s.Version + 1
+		}
+	}
 
 	newSchema := &Schema{
 		ID:      schemaID,
@@ -282,6 +317,10 @@ func (r *Registry) DeleteSubject(subject string) ([]int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.getModeLocked(subject) == ModeReadOnly {
+		return nil, ErrReadOnlyMode
+	}
+
 	schemas, exists := r.state.SubjectVersions[subject]
 	if !exists || len(schemas) == 0 {
 		return nil, fmt.Errorf("%w: subject %q", ErrSubjectNotFound, subject)
@@ -294,15 +333,128 @@ func (r *Registry) DeleteSubject(subject string) ([]int, error) {
 
 	delete(r.state.SubjectVersions, subject)
 	delete(r.state.SubjectCompat, subject)
+	delete(r.state.SubjectMode, subject)
 
 	return versions, nil
+}
+
+// DeleteSchemaVersion deletes a single version from a subject (version <= 0 deletes latest).
+func (r *Registry) DeleteSchemaVersion(subject string, version int) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.getModeLocked(subject) == ModeReadOnly {
+		return 0, ErrReadOnlyMode
+	}
+
+	schemas, exists := r.state.SubjectVersions[subject]
+	if !exists || len(schemas) == 0 {
+		return 0, fmt.Errorf("%w: subject %q", ErrSubjectNotFound, subject)
+	}
+
+	targetIdx := -1
+	if version <= 0 {
+		targetIdx = len(schemas) - 1
+	} else {
+		for i, s := range schemas {
+			if s.Version == version {
+				targetIdx = i
+				break
+			}
+		}
+	}
+	if targetIdx < 0 {
+		return 0, fmt.Errorf("%w: version %d for subject %q", ErrVersionNotFound, version, subject)
+	}
+
+	deletedVersion := schemas[targetIdx].Version
+	remaining := append(schemas[:targetIdx], schemas[targetIdx+1:]...)
+	if len(remaining) == 0 {
+		delete(r.state.SubjectVersions, subject)
+	} else {
+		r.state.SubjectVersions[subject] = remaining
+	}
+	return deletedVersion, nil
+}
+
+// LookupSchema checks if a schema has already been registered under the given subject.
+func (r *Registry) LookupSchema(subject string, schemaType string, schemaStr string) (*Schema, error) {
+	if strings.TrimSpace(subject) == "" {
+		return nil, fmt.Errorf("%w: subject cannot be empty", ErrSubjectNotFound)
+	}
+
+	normType := strings.ToUpper(strings.TrimSpace(schemaType))
+	if normType == "" {
+		normType = TypeAvro
+	}
+	canonicalStr, err := validateSchema(normType, schemaStr)
+	if err != nil {
+		return nil, err
+	}
+
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	schemas, exists := r.state.SubjectVersions[subject]
+	if !exists || len(schemas) == 0 {
+		return nil, fmt.Errorf("%w: subject %q", ErrSubjectNotFound, subject)
+	}
+
+	for _, s := range schemas {
+		if s.Type == normType && s.Schema == canonicalStr {
+			cp := *s
+			return &cp, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: schema not registered under subject %q", ErrSchemaNotFound, subject)
+}
+
+// SetMode sets the operational mode globally (subject == "") or for a specific subject.
+func (r *Registry) SetMode(subject string, mode Mode) error {
+	norm := Mode(strings.ToUpper(strings.TrimSpace(string(mode))))
+	switch norm {
+	case ModeReadWrite, ModeReadOnly, ModeImport:
+	default:
+		return fmt.Errorf("%w: %s", ErrInvalidMode, mode)
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state.SubjectMode == nil {
+		r.state.SubjectMode = make(map[string]Mode)
+	}
+	if subject == "" {
+		r.state.GlobalMode = norm
+	} else {
+		r.state.SubjectMode[subject] = norm
+	}
+	return nil
+}
+
+// GetMode returns the effective operational mode for a subject (or global when subject == "").
+func (r *Registry) GetMode(subject string) Mode {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.getModeLocked(subject)
+}
+
+func (r *Registry) getModeLocked(subject string) Mode {
+	if subject != "" && r.state.SubjectMode != nil {
+		if m, ok := r.state.SubjectMode[subject]; ok && m != "" {
+			return m
+		}
+	}
+	if r.state.GlobalMode != "" {
+		return r.state.GlobalMode
+	}
+	return ModeReadWrite
 }
 
 // SetCompatibility sets compatibility level for a subject or globally if subject is empty.
 func (r *Registry) SetCompatibility(subject string, level CompatibilityLevel) error {
 	normLevel := CompatibilityLevel(strings.ToUpper(strings.TrimSpace(string(level))))
 	switch normLevel {
-	case BACKWARD, FORWARD, FULL, NONE:
+	case BACKWARD, BACKWARD_TRANSITIVE, FORWARD, FORWARD_TRANSITIVE, FULL, FULL_TRANSITIVE, NONE:
 	default:
 		return fmt.Errorf("%w: %s", ErrInvalidCompatLevel, level)
 	}
@@ -392,6 +544,9 @@ func (r *Registry) TestCompatibilityWithVersion(subject string, version int, sch
 		Schema:  canonicalStr,
 	}
 
+	if version <= 0 && isTransitiveLevel(compatLevel) {
+		return checkCompatibilitySeries(compatLevel, schemas, newCandidate)
+	}
 	return checkCompatibility(compatLevel, targetSchema, newCandidate)
 }
 
@@ -425,6 +580,12 @@ func (r *Registry) ImportState(data []byte) error {
 	}
 	if state.GlobalCompat == "" {
 		state.GlobalCompat = BACKWARD
+	}
+	if state.SubjectMode == nil {
+		state.SubjectMode = make(map[string]Mode)
+	}
+	if state.GlobalMode == "" {
+		state.GlobalMode = ModeReadWrite
 	}
 	r.state = state
 	return nil

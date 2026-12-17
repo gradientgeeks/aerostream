@@ -149,6 +149,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/compatibility/", s.handleCompatibility)
 	mux.HandleFunc("/config", s.handleConfig)
 	mux.HandleFunc("/config/", s.handleConfig)
+	mux.HandleFunc("/mode", s.handleMode)
+	mux.HandleFunc("/mode/", s.handleMode)
 }
 
 func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
@@ -1178,6 +1180,10 @@ func (s *Server) handleSubjects(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			versions, err := s.schemaRegistry.DeleteSubject(subject)
 			if err != nil {
+				if errors.Is(err, schemaregistry.ErrReadOnlyMode) {
+					writeError(w, http.StatusUnprocessableEntity, 42205, err.Error())
+					return
+				}
 				if errors.Is(err, schemaregistry.ErrSubjectNotFound) {
 					writeError(w, http.StatusNotFound, 40401, fmt.Sprintf("Subject '%s' not found.", subject))
 					return
@@ -1188,7 +1194,39 @@ func (s *Server) handleSubjects(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(versions)
 			return
 		}
-		writeError(w, http.StatusNotFound, 404, "Not found")
+		if r.Method == http.MethodPost {
+			// Confluent API: POST /subjects/{subject} — check if schema is registered under subject
+			var req schemaRequestPayload
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeError(w, http.StatusBadRequest, 400, fmt.Sprintf("Invalid request payload: %v", err))
+				return
+			}
+			schemaStr := req.getSchemaString()
+			if schemaStr == "" {
+				writeError(w, http.StatusUnprocessableEntity, 42201, "Schema cannot be empty")
+				return
+			}
+			found, err := s.schemaRegistry.LookupSchema(subject, req.getSchemaType(), schemaStr)
+			if err != nil {
+				if errors.Is(err, schemaregistry.ErrSubjectNotFound) {
+					writeError(w, http.StatusNotFound, 40401, fmt.Sprintf("Subject '%s' not found.", subject))
+					return
+				}
+				if errors.Is(err, schemaregistry.ErrSchemaNotFound) {
+					writeError(w, http.StatusNotFound, 40403, fmt.Sprintf("Schema not found under subject '%s'.", subject))
+					return
+				}
+				if errors.Is(err, schemaregistry.ErrInvalidSchema) {
+					writeError(w, http.StatusUnprocessableEntity, 42201, fmt.Sprintf("Invalid schema: %v", err))
+					return
+				}
+				writeError(w, http.StatusInternalServerError, 500, err.Error())
+				return
+			}
+			json.NewEncoder(w).Encode(found)
+			return
+		}
+		writeError(w, http.StatusMethodNotAllowed, 405, "Method not allowed")
 		return
 	}
 
@@ -1224,6 +1262,10 @@ func (s *Server) handleSubjects(w http.ResponseWriter, r *http.Request) {
 			}
 			id, _, err := s.schemaRegistry.RegisterSchema(subject, req.getSchemaType(), schemaStr)
 			if err != nil {
+				if errors.Is(err, schemaregistry.ErrReadOnlyMode) {
+					writeError(w, http.StatusUnprocessableEntity, 42205, err.Error())
+					return
+				}
 				if errors.Is(err, schemaregistry.ErrIncompatibleSchema) {
 					writeError(w, http.StatusConflict, 409, fmt.Sprintf("Schema being registered is incompatible with an earlier schema: %v", err))
 					return
@@ -1247,6 +1289,39 @@ func (s *Server) handleSubjects(w http.ResponseWriter, r *http.Request) {
 	}
 
 	versionStr := strings.TrimPrefix(after, "/")
+	if r.Method == http.MethodDelete {
+		// Confluent API: DELETE /subjects/{subject}/versions/{version}
+		var vNum int
+		if strings.ToLower(versionStr) == "latest" {
+			vNum = 0
+		} else {
+			v, parseErr := strconv.Atoi(versionStr)
+			if parseErr != nil {
+				writeError(w, http.StatusNotFound, 40402, fmt.Sprintf("Invalid version: %s", versionStr))
+				return
+			}
+			vNum = v
+		}
+		deletedVersion, err := s.schemaRegistry.DeleteSchemaVersion(subject, vNum)
+		if err != nil {
+			if errors.Is(err, schemaregistry.ErrReadOnlyMode) {
+				writeError(w, http.StatusUnprocessableEntity, 42205, err.Error())
+				return
+			}
+			if errors.Is(err, schemaregistry.ErrSubjectNotFound) {
+				writeError(w, http.StatusNotFound, 40401, fmt.Sprintf("Subject '%s' not found.", subject))
+				return
+			}
+			if errors.Is(err, schemaregistry.ErrVersionNotFound) {
+				writeError(w, http.StatusNotFound, 40402, fmt.Sprintf("Version %s not found for subject '%s'.", versionStr, subject))
+				return
+			}
+			writeError(w, http.StatusInternalServerError, 500, err.Error())
+			return
+		}
+		json.NewEncoder(w).Encode(deletedVersion)
+		return
+	}
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, 405, "Method not allowed")
 		return
@@ -1292,6 +1367,10 @@ func (s *Server) handleSchemas(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := strings.Trim(r.URL.Path, "/")
+	if path == "schemas/types" {
+		json.NewEncoder(w).Encode(s.schemaRegistry.SupportedTypes())
+		return
+	}
 	if !strings.HasPrefix(path, "schemas/ids/") {
 		writeError(w, http.StatusNotFound, 404, "Not found")
 		return
@@ -1447,6 +1526,59 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"compatibility":      level,
 			"compatibilityLevel": level,
+		})
+		return
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, 405, "Method not allowed")
+		return
+	}
+}
+
+func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
+	if s.enableCORS(w, r) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+
+	path := strings.Trim(r.URL.Path, "/")
+	var subject string
+	if path != "mode" && strings.HasPrefix(path, "mode/") {
+		rawSubject := strings.TrimPrefix(path, "mode/")
+		var err error
+		subject, err = url.PathUnescape(rawSubject)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, 400, "Invalid subject in mode path")
+			return
+		}
+	} else if path != "mode" {
+		writeError(w, http.StatusNotFound, 404, "Not found")
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		mode := s.schemaRegistry.GetMode(subject)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"mode": mode,
+		})
+		return
+
+	case http.MethodPut:
+		var req struct {
+			Mode string `json:"mode"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, 400, fmt.Sprintf("Invalid JSON body: %v", err))
+			return
+		}
+		mode := schemaregistry.Mode(strings.ToUpper(strings.TrimSpace(req.Mode)))
+		if err := s.schemaRegistry.SetMode(subject, mode); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, 42204, fmt.Sprintf("Invalid mode: %v", err))
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"mode": mode,
 		})
 		return
 

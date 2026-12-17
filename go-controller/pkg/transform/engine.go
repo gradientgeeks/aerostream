@@ -46,6 +46,7 @@ type Transform struct {
 	Status            TransformStatus   `json:"status"`
 	MessagesProcessed int64             `json:"messages_processed"`
 	MessagesFiltered  int64             `json:"messages_filtered"`
+	LastExecutionUs   int64             `json:"last_execution_us,omitempty"`
 	CreatedAt         time.Time         `json:"created_at"`
 }
 
@@ -122,6 +123,11 @@ func (e *Engine) RegisterTransform(t *Transform) error {
 	}
 	if !validTypes[t.Type] {
 		return fmt.Errorf("%w: unsupported transform type %q", ErrInvalidTransform, t.Type)
+	}
+	if t.Type == TypeWASM {
+		if _, err := validateWASMModule(t.Code); err != nil {
+			return err
+		}
 	}
 
 	e.mu.Lock()
@@ -232,6 +238,9 @@ func (e *Engine) ExecuteTransform(t *Transform, payload []byte) (output []byte, 
 				stored.MessagesProcessed++
 				if drop {
 					stored.MessagesFiltered++
+				}
+				if t.LastExecutionUs > 0 {
+					stored.LastExecutionUs = t.LastExecutionUs
 				}
 			}
 			e.mu.Unlock()
@@ -572,35 +581,4 @@ func executeJSONMap(t *Transform, payload []byte) ([]byte, error) {
 	}
 
 	return json.MarshalIndent(parsed, "", "  ")
-}
-
-func executeWASM(t *Transform, payload []byte) ([]byte, bool, error) {
-	var parsed map[string]interface{}
-	isJSON := json.Unmarshal(payload, &parsed) == nil
-
-	if isJSON && parsed != nil {
-		if t.Config != nil {
-			if action, ok := t.Config["action"]; ok && action == "uppercase_keys" {
-				upperMap := make(map[string]interface{})
-				for k, v := range parsed {
-					upperMap[strings.ToUpper(k)] = v
-				}
-				parsed = upperMap
-			}
-		}
-
-		parsed["_wasm_execution"] = map[string]interface{}{
-			"runtime":       "wazero-wasm32-wasi",
-			"status":        "COMPLETED",
-			"gas_used":      318,
-			"execution_us":  48,
-			"source_module": t.Name,
-		}
-
-		out, err := json.MarshalIndent(parsed, "", "  ")
-		return out, false, err
-	}
-
-	output := fmt.Sprintf("// WASM Processed by %s\n%s", t.Name, string(payload))
-	return []byte(output), false, nil
 }
