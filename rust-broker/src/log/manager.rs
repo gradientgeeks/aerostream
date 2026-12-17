@@ -80,6 +80,16 @@ pub struct PartitionLog {
     pub drop_cache_after_writeback: bool,
     /// Woken after every append so long-polling Fetch requests (min_bytes / max_wait_ms) can re-check.
     pub append_notify: Option<Arc<tokio::sync::Notify>>,
+    /// Woken whenever `high_watermark` advances (used by `acks=all` Produce waiters).
+    pub hw_notify: Arc<tokio::sync::Notify>,
+    /// Active-segment fsync policy (`none`, `every_append`, `interval_ms`).
+    pub fsync_policy: crate::config::FsyncPolicy,
+    /// Last time `sync_data()` was called on the active segment.
+    last_fsync: std::time::Instant,
+    /// Number of `sync_data()` calls performed on this partition (observability/tests).
+    pub fsync_count: u64,
+    /// Current leader epoch for `OffsetsForLeaderEpoch` (ApiKey 23).
+    pub leader_epoch: i32,
 
     // Configurations
     pub max_segment_size: u64,
@@ -233,23 +243,10 @@ impl PartitionLog {
         let active_log = PooledFile::new(pool.clone(), active_seg.log_path.clone());
         let active_idx = PooledFile::new(pool, active_seg.idx_path.clone());
 
-        // Determine next offset from the last index entry of active segment. The handles are opened through the
-        // pool, so recovering thousands of partitions at startup never holds more than the pool cap.
-        let idx_file = active_idx.get()?;
-        let index_len = idx_file.metadata()?.len();
-        let next_offset = if index_len >= 16 {
-            use std::os::unix::fs::FileExt;
-            let mut buf = [0u8; 16];
-            idx_file.read_exact_at(&mut buf, index_len - 16)?;
-            u64::from_be_bytes(buf[0..8].try_into().unwrap()) + 1
-        } else {
-            active_seg.base_offset
-        };
-        drop(idx_file);
-
-        // Appends use positioned writes at the tracked lengths
-        let active_len = active_log.get()?.metadata()?.len();
-        let active_idx_len = index_len;
+        // Startup crash recovery: validate active `.log`/`.idx` consistency and safely
+        // truncate trailing partial/corrupt bytes before computing offsets and lengths.
+        let (active_len, active_idx_len, next_offset) =
+            Self::recover_active_segment(&active_log, &active_idx, active_seg.base_offset)?;
 
         let partition_dir_for_txn = partition_dir.clone();
         let mut log = Self {
@@ -270,6 +267,11 @@ impl PartitionLog {
             writeback_bytes: 0,
             drop_cache_after_writeback: false,
             append_notify: None,
+            hw_notify: Arc::new(tokio::sync::Notify::new()),
+            fsync_policy: crate::config::FsyncPolicy::None,
+            last_fsync: std::time::Instant::now(),
+            fsync_count: 0,
+            leader_epoch: 0,
             max_segment_size,
             broker_id,
             storage_base_dir,
@@ -291,6 +293,184 @@ impl PartitionLog {
         Ok(log)
     }
 
+    /// Validates active segment `.log` and `.idx` consistency at startup and truncates
+    /// any trailing partial or corrupt bytes safely.
+    /// Returns `(valid_log_len, valid_idx_len, next_offset)`.
+    fn recover_active_segment(
+        active_log: &PooledFile,
+        active_idx: &PooledFile,
+        base_offset: u64,
+    ) -> io::Result<(u64, u64, u64)> {
+        use std::os::unix::fs::FileExt;
+
+        let log_file = active_log.get()?;
+        let idx_file = active_idx.get()?;
+        let orig_log_len = log_file.metadata()?.len();
+        let orig_idx_len = idx_file.metadata()?.len();
+
+        // 1. Truncate any partial trailing index entry (< 16 bytes).
+        let mut valid_idx_len = (orig_idx_len / 16) * 16;
+        let mut valid_log_len = orig_log_len;
+
+        if valid_idx_len != orig_idx_len {
+            warn!(
+                "[AeroMQ Recovery] Truncating partial index tail: {} -> {} bytes",
+                orig_idx_len, valid_idx_len
+            );
+        }
+
+        // 2. Scan index entries to ensure monotonicity and in-bounds log positions.
+        let num_entries = valid_idx_len / 16;
+        let mut prev_off: Option<u64> = None;
+        let mut prev_pos: Option<u64> = None;
+        let mut good_entries: u64 = 0;
+
+        for i in 0..num_entries {
+            let mut buf = [0u8; 16];
+            idx_file.read_exact_at(&mut buf, i * 16)?;
+            let off = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+            let pos = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+
+            let monotonic_off = match prev_off {
+                None => off >= base_offset,
+                Some(p) => off > p,
+            };
+            let monotonic_pos = match prev_pos {
+                None => pos <= valid_log_len,
+                Some(p) => pos >= p && pos <= valid_log_len,
+            };
+            if !monotonic_off || !monotonic_pos {
+                warn!(
+                    "[AeroMQ Recovery] Corrupt index entry {} (off={}, pos={}, log_len={}); truncating index",
+                    i, off, pos, valid_log_len
+                );
+                break;
+            }
+            prev_off = Some(off);
+            prev_pos = Some(pos);
+            good_entries = i + 1;
+        }
+        valid_idx_len = good_entries * 16;
+
+        // 3. Validate the trailing log entry against `.log` contents:
+        //    - If index is empty but `.log` has bytes, truncate `.log` to 0 (unindexed crash tail).
+        //    - If the last indexed entry is a Magic-2 Kafka RecordBatch, verify its declared length
+        //      and CRC32C; drop partial/corrupt trailing batches and truncate trailing unindexed bytes.
+        while good_entries > 0 {
+            let mut buf = [0u8; 16];
+            idx_file.read_exact_at(&mut buf, (good_entries - 1) * 16)?;
+            let last_pos = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+
+            if last_pos >= valid_log_len {
+                if last_pos > valid_log_len {
+                    good_entries -= 1;
+                    valid_idx_len = good_entries * 16;
+                    continue;
+                }
+                break;
+            }
+
+            let remaining = (valid_log_len - last_pos) as usize;
+            if remaining >= 17 {
+                let mut hdr = [0u8; 17];
+                log_file.read_exact_at(&mut hdr, last_pos)?;
+                if hdr[16] == 2 {
+                    let blen = i32::from_be_bytes(hdr[8..12].try_into().unwrap());
+                    let expected = if blen >= 49 {
+                        12usize.checked_add(blen as usize)
+                    } else {
+                        None
+                    };
+                    match expected {
+                        Some(exp) if exp <= remaining => {
+                            let mut batch_bytes = vec![0u8; exp];
+                            log_file.read_exact_at(&mut batch_bytes, last_pos)?;
+                            if crate::txn::batch::verify_crc(&batch_bytes).is_ok() {
+                                let exact_end = last_pos + exp as u64;
+                                if exact_end < valid_log_len {
+                                    warn!(
+                                        "[AeroMQ Recovery] Truncating {} trailing unindexed log bytes after valid Magic-2 batch",
+                                        valid_log_len - exact_end
+                                    );
+                                    valid_log_len = exact_end;
+                                }
+                                break;
+                            } else {
+                                warn!(
+                                    "[AeroMQ Recovery] Corrupt CRC on trailing Magic-2 batch at pos {}; truncating",
+                                    last_pos
+                                );
+                                valid_log_len = last_pos;
+                                good_entries -= 1;
+                                valid_idx_len = good_entries * 16;
+                                continue;
+                            }
+                        }
+                        _ => {
+                            warn!(
+                                "[AeroMQ Recovery] Partial/truncated Magic-2 batch at pos {} (blen={}, remaining={}); truncating",
+                                last_pos, blen, remaining
+                            );
+                            valid_log_len = last_pos;
+                            good_entries -= 1;
+                            valid_idx_len = good_entries * 16;
+                            continue;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+
+        if good_entries == 0 && valid_log_len > 0 {
+            warn!(
+                "[AeroMQ Recovery] Empty index with {} trailing unindexed log bytes; truncating log to 0",
+                valid_log_len
+            );
+            valid_log_len = 0;
+        }
+
+        if valid_log_len != orig_log_len {
+            log_file.set_len(valid_log_len)?;
+        }
+        if valid_idx_len != orig_idx_len {
+            idx_file.set_len(valid_idx_len)?;
+        }
+
+        let next_offset = if good_entries > 0 {
+            let mut buf = [0u8; 16];
+            idx_file.read_exact_at(&mut buf, (good_entries - 1) * 16)?;
+            u64::from_be_bytes(buf[0..8].try_into().unwrap()) + 1
+        } else {
+            base_offset
+        };
+
+        Ok((valid_log_len, valid_idx_len, next_offset))
+    }
+
+    /// Calls `sync_data()` on both the active segment's `.log` and `.idx` files.
+    pub fn sync_active_segment(&mut self) -> io::Result<()> {
+        self.active_log.get()?.sync_data()?;
+        self.active_idx.get()?.sync_data()?;
+        self.fsync_count += 1;
+        Ok(())
+    }
+
+    /// Enforces the configured `fsync_policy` after an append.
+    fn maybe_fsync(&mut self) -> io::Result<()> {
+        match self.fsync_policy {
+            crate::config::FsyncPolicy::None => Ok(()),
+            crate::config::FsyncPolicy::EveryAppend => self.sync_active_segment(),
+            crate::config::FsyncPolicy::IntervalMs(ms) => {
+                if self.last_fsync.elapsed() >= std::time::Duration::from_millis(ms) {
+                    self.sync_active_segment()?;
+                    self.last_fsync = std::time::Instant::now();
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Directory where cold-tier segments for this partition are stored,
     /// nested under the broker's configured storage directory:
     /// `<storage_base_dir>/cold_storage/broker_{id}/<topic>/partition_{n}`.
@@ -308,22 +488,28 @@ impl PartitionLog {
     }
 
     pub fn recompute_high_watermark(&mut self) {
+        let old_hw = self.high_watermark;
         let has_other_replicas = self.replica_ids.iter().any(|&id| id != self.broker_id);
         if !has_other_replicas {
             self.high_watermark = self.next_offset;
-            return;
-        }
-
-        let mut min_offset = self.next_offset;
-        for &rep_id in &self.replica_ids {
-            if rep_id != self.broker_id {
-                let rep_offset = self.replica_offsets.get(&rep_id).copied().unwrap_or(0);
-                if rep_offset < min_offset {
-                    min_offset = rep_offset;
+        } else {
+            let mut min_offset = self.next_offset;
+            for &rep_id in &self.replica_ids {
+                if rep_id != self.broker_id {
+                    let rep_offset = self.replica_offsets.get(&rep_id).copied().unwrap_or(0);
+                    if rep_offset < min_offset {
+                        min_offset = rep_offset;
+                    }
                 }
             }
+            self.high_watermark = min_offset;
         }
-        self.high_watermark = min_offset;
+        if self.high_watermark > old_hw {
+            self.hw_notify.notify_waiters();
+            if let Some(n) = &self.append_notify {
+                n.notify_waiters();
+            }
+        }
     }
 
     /// Checks and updates producer sequence using `ProducerStateTracker`.
@@ -353,14 +539,11 @@ impl PartitionLog {
         if let Some(state) = self.producer_tracker.get_producer_state(producer_id) {
             let last_seq = state.last_sequence;
             if base_sequence <= last_seq {
-                // Duplicate message sequence -> return duplicate ACK without writing
-                let cached = self
-                    .producer_tracker
-                    .sequence_offsets
-                    .get(&(producer_id, base_sequence))
-                    .copied()
-                    .unwrap_or(state.last_offset);
-                Ok(Some(cached as i64))
+                // Duplicate message sequence -> return duplicate ACK without writing if in 5-batch window
+                match self.producer_tracker.lookup_duplicate_offset(producer_id, base_sequence) {
+                    Some(cached) => Ok(Some(cached as i64)),
+                    None => Err(45), // OutOfOrderSequenceNumber (older than 5-batch sliding window)
+                }
             } else if base_sequence == last_seq + 1 {
                 // Monotonically ordered next sequence
                 Ok(None)
@@ -421,6 +604,7 @@ impl PartitionLog {
         self.active_idx_len += 16;
 
         self.next_offset += 1;
+        self.maybe_fsync()?;
 
         // Retention is enforced on a timer (like Kafka's log cleaner) and after a roll, not after every record:
         // it stats every segment file.
@@ -455,6 +639,7 @@ impl PartitionLog {
             let cur_len = self.active_len + data.len() as u64;
             if cur_len + e.len() as u64 > self.max_segment_size && cur_len > 0 {
                 self.flush_pending(&mut data, &mut idx)?;
+        self.maybe_fsync()?;
                 self.roll_over()?;
                 rolled = true;
             }
@@ -465,6 +650,7 @@ impl PartitionLog {
             data.extend_from_slice(e);
         }
         self.flush_pending(&mut data, &mut idx)?;
+        self.maybe_fsync()?;
 
         if rolled || self.last_retention_check.elapsed() >= std::time::Duration::from_secs(1) {
             self.clean_retention()?;
@@ -526,6 +712,7 @@ impl PartitionLog {
         self.active_idx_len += 16;
 
         self.next_offset += record_count.max(1);
+        self.maybe_fsync()?;
 
         if rolled || self.last_retention_check.elapsed() >= std::time::Duration::from_secs(1) {
             self.clean_retention()?;
@@ -668,6 +855,11 @@ impl PartitionLog {
 
     fn roll_over(&mut self) -> io::Result<()> {
         let old_active_seg = self.segments.last().unwrap().clone();
+
+        // Ensure the sealed segment is durable if an fsync policy is active.
+        if self.fsync_policy != crate::config::FsyncPolicy::None {
+            self.sync_active_segment()?;
+        }
 
         // Start writeback of the unflushed tail of the sealed segment, then archive it (link, no data copy).
         if self.writeback_bytes > 0 && self.active_len > self.writeback_start {
@@ -1118,6 +1310,8 @@ pub struct LogManager {
     // Paced writeback (see PartitionLog::write_back_progress)
     pub writeback_bytes: u64,
     pub drop_cache_after_writeback: bool,
+    /// Active-segment fsync policy applied to opened partitions.
+    pub fsync_policy: crate::config::FsyncPolicy,
     /// Shared notifier for appends on any partition (see PartitionLog::append_notify).
     pub append_notify: Arc<tokio::sync::Notify>,
 
@@ -1144,6 +1338,7 @@ impl LogManager {
             tiered_provider: None,
             writeback_bytes: 0,
             drop_cache_after_writeback: false,
+            fsync_policy: crate::config::FsyncPolicy::None,
             append_notify: Arc::new(tokio::sync::Notify::new()),
             partitions: RwLock::new(HashMap::new()),
             txn_coord: std::sync::OnceLock::new(),
@@ -1182,6 +1377,11 @@ impl LogManager {
     pub fn with_writeback(mut self, writeback_bytes: u64, drop_cache_after_writeback: bool) -> Self {
         self.writeback_bytes = writeback_bytes;
         self.drop_cache_after_writeback = drop_cache_after_writeback;
+        self
+    }
+
+    pub fn with_fsync_policy(mut self, policy: crate::config::FsyncPolicy) -> Self {
+        self.fsync_policy = policy;
         self
     }
 
@@ -1330,6 +1530,7 @@ impl LogManager {
         log.tiered_provider = self.tiered_provider.clone();
         log.writeback_bytes = self.writeback_bytes;
         log.drop_cache_after_writeback = self.drop_cache_after_writeback;
+        log.fsync_policy = self.fsync_policy;
         // Each partition gets its own Notify. A single shared Notify would mean every append to any
         // partition on the broker wakes every long-polling Fetch on every other partition too (an
         // O(total waiters) wakeup storm per append).
@@ -1676,5 +1877,109 @@ mod tests {
         let (_, _, _, entries) = log.read_range_entries(3, 10, 30).unwrap().unwrap();
         assert_eq!(entries, vec![(3, 13), (4, 14)]);
         assert!(log.read_range_entries(10, 10, 1 << 20).unwrap().is_none());
+    }
+
+    #[test]
+    fn fsync_policy_none_every_append_and_interval() {
+        use crate::config::FsyncPolicy;
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. None: never calls sync_data
+        let mut log_none = PartitionLog::new(dir.path(), "fsync-none", 0, 1, 1 << 20, None, None).unwrap();
+        log_none.fsync_policy = FsyncPolicy::None;
+        for _ in 0..5 {
+            log_none.append(b"hello").unwrap();
+        }
+        assert_eq!(log_none.fsync_count, 0);
+
+        // 2. EveryAppend: syncs on every append / append_entries
+        let mut log_every = PartitionLog::new(dir.path(), "fsync-every", 0, 1, 1 << 20, None, None).unwrap();
+        log_every.fsync_policy = FsyncPolicy::EveryAppend;
+        for _ in 0..3 {
+            log_every.append(b"hello").unwrap();
+        }
+        assert_eq!(log_every.fsync_count, 3);
+        log_every.append_entries(&[b"a".as_slice(), b"b".as_slice()]).unwrap();
+        assert_eq!(log_every.fsync_count, 4);
+
+        // 3. IntervalMs: skips sync until interval elapses
+        let mut log_int = PartitionLog::new(dir.path(), "fsync-int", 0, 1, 1 << 20, None, None).unwrap();
+        log_int.fsync_policy = FsyncPolicy::IntervalMs(50);
+        log_int.append(b"a").unwrap();
+        assert_eq!(log_int.fsync_count, 0);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        log_int.append(b"b").unwrap();
+        assert_eq!(log_int.fsync_count, 1);
+        log_int.append(b"c").unwrap();
+        assert_eq!(log_int.fsync_count, 1);
+    }
+
+    #[test]
+    fn startup_crash_recovery_truncates_partial_idx_and_corrupt_tail() {
+        use std::io::Write;
+        use crate::kafka::handlers::{encode_idempotent_records_batch, KafkaRecord};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case 1: Empty index with trailing unindexed log bytes -> log truncated to 0
+        {
+            let mut log = PartitionLog::new(dir.path(), "rec1", 0, 1, 1 << 20, None, None).unwrap();
+            let log_path = log.segments[0].log_path.clone();
+            log.make_dormant();
+            drop(log);
+            fs::write(&log_path, b"partial-unindexed-crash-bytes").unwrap();
+
+            let recovered = PartitionLog::new(dir.path(), "rec1", 0, 1, 1 << 20, None, None).unwrap();
+            assert_eq!(recovered.next_offset, 0);
+            assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
+        }
+
+        // Case 2: Partial trailing index entry (< 16 bytes) + index entry past EOF
+        {
+            let mut log = PartitionLog::new(dir.path(), "rec2", 0, 1, 1 << 20, None, None).unwrap();
+            log.append(b"entry-0").unwrap();
+            log.append(b"entry-1").unwrap();
+            let idx_path = log.segments[0].idx_path.clone();
+            log.make_dormant();
+            drop(log);
+
+            // Append a bogus index entry pointing past EOF + 7 partial bytes
+            let mut f = fs::OpenOptions::new().append(true).open(&idx_path).unwrap();
+            f.write_all(&2u64.to_be_bytes()).unwrap();
+            f.write_all(&99999u64.to_be_bytes()).unwrap();
+            f.write_all(&[0xAA; 7]).unwrap();
+            drop(f);
+
+            let recovered = PartitionLog::new(dir.path(), "rec2", 0, 1, 1 << 20, None, None).unwrap();
+            assert_eq!(recovered.next_offset, 2);
+            assert_eq!(fs::metadata(&idx_path).unwrap().len(), 32);
+        }
+
+        // Case 3: Magic-2 RecordBatches — trailing unindexed bytes & corrupt CRC batch truncated safely
+        {
+            let mut log = PartitionLog::new(dir.path(), "rec3", 0, 1, 1 << 20, None, None).unwrap();
+            let b0 = encode_idempotent_records_batch(0, 1, 0, 0, &[KafkaRecord::new(None, Some(b"good0".to_vec()))]);
+            let b1 = encode_idempotent_records_batch(1, 1, 0, 1, &[KafkaRecord::new(None, Some(b"good1".to_vec()))]);
+            log.append(&b0).unwrap();
+            log.append(&b1).unwrap();
+            let log_path = log.segments[0].log_path.clone();
+            let idx_path = log.segments[0].idx_path.clone();
+            let good_b0_len = b0.len() as u64;
+            log.make_dormant();
+            drop(log);
+
+            // Corrupt a payload byte inside b1 (breaks CRC32C) and append extra garbage bytes
+            let mut raw = fs::read(&log_path).unwrap();
+            let last_byte_idx = raw.len() - 1;
+            raw[last_byte_idx] ^= 0xFF;
+            raw.extend_from_slice(b"trailing-garbage");
+            fs::write(&log_path, &raw).unwrap();
+
+            let recovered = PartitionLog::new(dir.path(), "rec3", 0, 1, 1 << 20, None, None).unwrap();
+            // b1 was corrupt so recovery dropped b1 and preserved b0
+            assert_eq!(recovered.next_offset, 1);
+            assert_eq!(fs::metadata(&log_path).unwrap().len(), good_b0_len);
+            assert_eq!(fs::metadata(&idx_path).unwrap().len(), 16);
+        }
     }
 }

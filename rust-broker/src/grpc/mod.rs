@@ -1,5 +1,7 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::sleep;
 use tonic::transport::{Channel, ClientTlsConfig, Certificate, Identity};
 use tonic::{Request, metadata::MetadataValue};
@@ -147,6 +149,16 @@ pub async fn run_control_plane_loop(
         }
 
         // 2. Heartbeat Loop
+        let mut follower_mgr = FollowerFetcherManager::new(
+            broker_id,
+            log_manager.clone(),
+            cfg.clone(),
+            Arc::new(GrpcLeaderResolver {
+                discovery_client: discovery_client.clone(),
+                auth_token: auth_token.clone(),
+            }),
+        );
+
         loop {
             let offsets_raw = log_manager.get_all_offsets().await;
             let mut replica_offsets = Vec::new();
@@ -194,33 +206,13 @@ pub async fn run_control_plane_loop(
                         }
                     }
 
-                    // Reconcile Followers (Replicate data from assigned leaders)
-                    for follower in &resp.assigned_followers {
-                        let log_mgr = log_manager.clone();
-                        let disc_client = discovery_client.clone();
-                        let topic = follower.topic.clone();
-                        let partition = follower.partition;
-                        let leader_id = follower.leader_id;
-                        let task_cfg = cfg.clone();
-
-                        // Spawn async replication task for this follower partition
-                        tokio::spawn(async move {
-                            if let Err(e) = replicate_partition(
-                                broker_id,
-                                topic,
-                                partition,
-                                leader_id,
-                                disc_client,
-                                log_mgr,
-                                task_cfg,
-                            ).await {
-                                debug!("[AeroMQ Broker] Replication error for partition: {:?}", e);
-                            }
-                        });
-                    }
+                    // Reconcile persistent background follower fetcher tasks (reusing TCP/TLS connections,
+                    // fetching batches continuously, cancelling cleanly when unassigned or promoted to leader).
+                    follower_mgr.reconcile(&resp.assigned_followers, &resp.assigned_leaders);
                 }
                 Err(e) => {
                     warn!("[AeroMQ Broker] Heartbeat failed: {:?}. Re-registering...", e);
+                    follower_mgr.cancel_all();
                     break; // break heartbeat loop to trigger registration retry
                 }
             }
@@ -311,94 +303,503 @@ mod tests {
         let req = authed(MetadataRequest { topics: vec!["a".into(), "b".into()] }, &token);
         assert_eq!(req.get_ref().topics, vec!["a".to_string(), "b".to_string()]);
     }
+
+    struct StaticResolver {
+        addr: String,
+    }
+
+    #[async_trait::async_trait]
+    impl LeaderEndpointResolver for StaticResolver {
+        async fn resolve(&self, _topic: &str, _leader_id: u32) -> Result<(String, String), String> {
+            Ok(("127.0.0.1".to_string(), self.addr.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_continuous_follower_replication_and_clean_cancellation() {
+        // Pick a free ephemeral port for the leader DataServer.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let leader_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let leader_dir = tempfile::tempdir().unwrap();
+        let follower_dir = tempfile::tempdir().unwrap();
+
+        let leader_log = Arc::new(LogManager::new(leader_dir.path(), 1).with_limits(1 << 20, None, None));
+        let follower_log = Arc::new(LogManager::new(follower_dir.path(), 2).with_limits(1 << 20, None, None));
+
+        let mut leader_cfg = BrokerConfig::default();
+        leader_cfg.id = 1;
+        let leader_cfg = Arc::new(leader_cfg);
+
+        let mut follower_cfg = BrokerConfig::default();
+        follower_cfg.id = 2;
+        let follower_cfg = Arc::new(follower_cfg);
+
+        // Pre-populate leader with 25 entries of 4 KiB each (100 KiB > old 64 KiB single-entry limit).
+        {
+            let part = leader_log.get_partition("repl-topic", 0).await.unwrap();
+            let mut guard = part.lock().await;
+            guard.replica_ids = vec![1, 2];
+            for i in 0..25u8 {
+                guard.append(&vec![i; 4096]).unwrap();
+            }
+        }
+
+        // Start leader DataServer in background.
+        let server = crate::net::DataServer::new(leader_addr, leader_log.clone(), leader_cfg);
+        let server_handle = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut mgr = FollowerFetcherManager::new(
+            2,
+            follower_log.clone(),
+            follower_cfg,
+            Arc::new(StaticResolver { addr: leader_addr.to_string() }),
+        );
+
+        let assign = vec![aeromq::PartitionAssignment {
+            topic: "repl-topic".into(),
+            partition: 0,
+            leader_id: 1,
+            replica_ids: vec![1, 2],
+        }];
+        mgr.reconcile(&assign, &[]);
+        assert_eq!(mgr.active_count(), 1);
+        assert!(mgr.is_following("repl-topic", 0, 1));
+
+        // Wait for follower to continuously catch up all 25 entries well under 2s.
+        let follower_part = follower_log.get_partition("repl-topic", 0).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if follower_part.lock().await.next_offset >= 25 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "follower did not catch up initial 25 entries");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Append 10 more entries on leader while follower is long-polling on the reused connection.
+        {
+            let part = leader_log.get_partition("repl-topic", 0).await.unwrap();
+            let mut guard = part.lock().await;
+            for i in 25..35u8 {
+                guard.append(&vec![i; 4096]).unwrap();
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if follower_part.lock().await.next_offset >= 35 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "follower did not replicate incremental batch");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Leader high watermark should also have advanced as follower fetched.
+        {
+            let leader_part = leader_log.get_partition("repl-topic", 0).await.unwrap();
+            let hw = leader_part.lock().await.high_watermark;
+            assert!(hw >= 25, "leader high_watermark should advance from follower fetches, got {}", hw);
+        }
+
+        // Promote partition to leader -> follower fetcher must cancel cleanly.
+        mgr.reconcile(&assign, &assign);
+        assert_eq!(mgr.active_count(), 0);
+        assert!(!mgr.is_following("repl-topic", 0, 1));
+
+        // Re-assign as follower, then unassign -> must cancel cleanly.
+        mgr.reconcile(&assign, &[]);
+        assert_eq!(mgr.active_count(), 1);
+        mgr.reconcile(&[], &[]);
+        assert_eq!(mgr.active_count(), 0);
+
+        server_handle.abort();
+    }
 }
 
-async fn replicate_partition(
+/// Resolves a leader broker ID to `(host, "host:data_port")` for follower replication.
+#[async_trait::async_trait]
+pub trait LeaderEndpointResolver: Send + Sync {
+    async fn resolve(&self, topic: &str, leader_id: u32) -> Result<(String, String), String>;
+}
+
+struct GrpcLeaderResolver {
+    discovery_client: DiscoveryServiceClient<Channel>,
+    auth_token: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl LeaderEndpointResolver for GrpcLeaderResolver {
+    async fn resolve(&self, topic: &str, leader_id: u32) -> Result<(String, String), String> {
+        let mut client = self.discovery_client.clone();
+        let meta_resp = client
+            .get_metadata(authed(
+                MetadataRequest {
+                    topics: vec![topic.to_string()],
+                },
+                &self.auth_token,
+            ))
+            .await
+            .map_err(|e| e.to_string())?
+            .into_inner();
+
+        let leader = meta_resp
+            .brokers
+            .iter()
+            .find(|b| b.broker_id == leader_id)
+            .ok_or_else(|| format!("Leader broker {} not found in cluster metadata", leader_id))?;
+
+        Ok((leader.host.clone(), format!("{}:{}", leader.host, leader.port)))
+    }
+}
+
+struct FollowerTaskHandle {
+    leader_id: u32,
+    cancel_tx: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+/// Manages persistent background follower fetcher tasks per assigned follower partition.
+/// Each partition task maintains a reusable TCP/TLS connection to its leader, fetches
+/// multi-entry batches continuously with long-polling, and cancels cleanly when
+/// unassigned, promoted to leader, or when the leader changes.
+pub struct FollowerFetcherManager {
+    broker_id: u32,
+    log_manager: Arc<LogManager>,
+    cfg: Arc<BrokerConfig>,
+    resolver: Arc<dyn LeaderEndpointResolver>,
+    tasks: HashMap<(String, u32), FollowerTaskHandle>,
+}
+
+/// Max bytes requested per continuous Replica Multi Fetch (cmd=5) round-trip.
+const REPLICA_FETCH_MAX_BYTES: u32 = 1024 * 1024;
+/// Long-poll wait on the leader when caught up (ms).
+const REPLICA_FETCH_MAX_WAIT_MS: u32 = 500;
+
+impl FollowerFetcherManager {
+    pub fn new(
+        broker_id: u32,
+        log_manager: Arc<LogManager>,
+        cfg: Arc<BrokerConfig>,
+        resolver: Arc<dyn LeaderEndpointResolver>,
+    ) -> Self {
+        Self {
+            broker_id,
+            log_manager,
+            cfg,
+            resolver,
+            tasks: HashMap::new(),
+        }
+    }
+
+    /// Number of currently active follower fetcher tasks.
+    #[allow(dead_code)]
+    pub fn active_count(&self) -> usize {
+        self.tasks.len()
+    }
+
+    /// Returns true if a follower task is running for `(topic, partition)` targeting `leader_id`.
+    #[allow(dead_code)]
+    pub fn is_following(&self, topic: &str, partition: u32, leader_id: u32) -> bool {
+        self.tasks
+            .get(&(topic.to_string(), partition))
+            .map_or(false, |t| t.leader_id == leader_id && !t.handle.is_finished())
+    }
+
+    /// Reconciles active follower tasks against the controller's latest leader/follower assignments.
+    pub fn reconcile(
+        &mut self,
+        assigned_followers: &[aeromq::PartitionAssignment],
+        assigned_leaders: &[aeromq::PartitionAssignment],
+    ) {
+        let leader_set: HashSet<(String, u32)> = assigned_leaders
+            .iter()
+            .map(|l| (l.topic.clone(), l.partition))
+            .collect();
+
+        let mut desired: HashMap<(String, u32), u32> = HashMap::new();
+        for f in assigned_followers {
+            let key = (f.topic.clone(), f.partition);
+            // Skip self-replication and any partition promoted to leader.
+            if f.leader_id == self.broker_id || leader_set.contains(&key) {
+                continue;
+            }
+            desired.insert(key, f.leader_id);
+        }
+
+        // Cancel tasks that are unassigned, promoted to leader, or whose leader changed.
+        let to_remove: Vec<(String, u32)> = self
+            .tasks
+            .iter()
+            .filter(|(k, handle)| match desired.get(*k) {
+                Some(&new_leader) => handle.leader_id != new_leader || handle.handle.is_finished(),
+                None => true,
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        for key in to_remove {
+            if let Some(task) = self.tasks.remove(&key) {
+                let _ = task.cancel_tx.send(true);
+                info!(
+                    "[AeroMQ Broker] Stopped follower fetcher for {}/{} (old leader={})",
+                    key.0, key.1, task.leader_id
+                );
+            }
+        }
+
+        // Spawn persistent tasks for newly assigned follower partitions.
+        for ((topic, partition), leader_id) in desired {
+            let key = (topic.clone(), partition);
+            if self.tasks.contains_key(&key) {
+                continue;
+            }
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let broker_id = self.broker_id;
+            let log_mgr = self.log_manager.clone();
+            let task_cfg = self.cfg.clone();
+            let resolver = self.resolver.clone();
+            let t_name = topic.clone();
+
+            info!(
+                "[AeroMQ Broker] Starting persistent follower fetcher for {}/{} from leader {}",
+                topic, partition, leader_id
+            );
+
+            let handle = tokio::spawn(async move {
+                run_follower_fetcher(
+                    broker_id,
+                    t_name,
+                    partition,
+                    leader_id,
+                    resolver,
+                    log_mgr,
+                    task_cfg,
+                    cancel_rx,
+                )
+                .await;
+            });
+
+            self.tasks.insert(
+                key,
+                FollowerTaskHandle {
+                    leader_id,
+                    cancel_tx,
+                    handle,
+                },
+            );
+        }
+    }
+
+    /// Cancels all active follower fetcher tasks cleanly.
+    pub fn cancel_all(&mut self) {
+        for ((topic, partition), task) in self.tasks.drain() {
+            let _ = task.cancel_tx.send(true);
+            debug!(
+                "[AeroMQ Broker] Cancelled follower fetcher for {}/{} (leader={})",
+                topic, partition, task.leader_id
+            );
+        }
+    }
+}
+
+impl Drop for FollowerFetcherManager {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
+
+/// Encodes a Command 5 (`Replica Multi Fetch`) request frame:
+/// `[magic(2)][cmd=5][body_len(4)][replica_id(4)][topic_len(2)][topic][partition(4)][start_offset(8)][max_bytes(4)][max_wait_ms(4)]`
+pub(crate) fn encode_replica_multi_fetch_frame(
+    replica_id: u32,
+    topic: &str,
+    partition: u32,
+    start_offset: u64,
+    max_bytes: u32,
+    max_wait_ms: u32,
+) -> Vec<u8> {
+    let topic_bytes = topic.as_bytes();
+    let body_len = 4 + 2 + topic_bytes.len() + 4 + 8 + 4 + 4;
+    let mut req = Vec::with_capacity(7 + body_len);
+    req.extend_from_slice(&[0xAE, 0x01]);
+    req.push(5); // cmd 5 = Replica Multi Fetch
+    req.extend_from_slice(&(body_len as u32).to_be_bytes());
+    req.extend_from_slice(&replica_id.to_be_bytes());
+    req.extend_from_slice(&(topic_bytes.len() as u16).to_be_bytes());
+    req.extend_from_slice(topic_bytes);
+    req.extend_from_slice(&partition.to_be_bytes());
+    req.extend_from_slice(&start_offset.to_be_bytes());
+    req.extend_from_slice(&max_bytes.to_be_bytes());
+    req.extend_from_slice(&max_wait_ms.to_be_bytes());
+    req
+}
+
+async fn run_follower_fetcher(
     broker_id: u32,
     topic: String,
     partition: u32,
     leader_id: u32,
-    mut discovery_client: DiscoveryServiceClient<Channel>,
+    resolver: Arc<dyn LeaderEndpointResolver>,
     log_manager: Arc<LogManager>,
     cfg: Arc<BrokerConfig>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if leader_id == broker_id {
-        return Ok(());
-    }
-
-    // 1. Get leader address from metadata
-    let meta_resp = discovery_client.get_metadata(authed(MetadataRequest {
-        topics: vec![topic.clone()],
-    }, &cfg.auth.token)).await?.into_inner();
-
-    let leader_broker = meta_resp.brokers.iter().find(|b| b.broker_id == leader_id);
-    let leader = match leader_broker {
-        Some(b) => b,
-        None => return Err(format!("Leader broker {} not found in cluster metadata", leader_id).into()),
-    };
-
-    let leader_host = leader.host.clone();
-    let leader_addr = format!("{}:{}", leader.host, leader.port);
-
-    // 2. Open local partition to check current next_offset
-    let part_log = log_manager.get_partition(&topic, partition).await?;
-    let next_offset = {
-        let guard = part_log.lock().await;
-        guard.next_offset
-    };
-
-    // 3. Connect to leader's data plane (TLS + AUTH handshake handled by helper)
+    mut cancel_rx: watch::Receiver<bool>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut stream = crate::net::client::connect_data_plane(
-        &leader_addr,
-        &leader_host,
-        &cfg.tls,
-        &cfg.auth.token,
-    ).await?;
+    let part_log = match log_manager.get_partition(&topic, partition).await {
+        Ok(p) => p,
+        Err(e) => {
+            error!(
+                "[AeroMQ Broker] Follower fetcher failed to open {}/{}: {:?}",
+                topic, partition, e
+            );
+            return;
+        }
+    };
 
-    // 4. Send Replica Fetch Request
-    // Payload: [replica_id (4)] [topic_len (2)] [topic] [partition (4)] [start_offset (8)] [max_bytes (4)]
-    let topic_bytes = topic.as_bytes();
-    let body_len = 4 + 2 + topic_bytes.len() + 4 + 8 + 4;
+    let mut backoff = Duration::from_millis(100);
+    let mut conn: Option<crate::net::client::ClientConn> = None;
 
-    let mut req = Vec::new();
-    req.extend_from_slice(&[0xAE, 0x01]); // magic
-    req.push(3); // cmd (Replica Fetch)
-    req.extend_from_slice(&(body_len as u32).to_be_bytes());
+    while !*cancel_rx.borrow() {
+        // 1. Ensure we have a live connection to the leader (reused across fetch batches).
+        if conn.is_none() {
+            let resolved = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => break,
+                r = resolver.resolve(&topic, leader_id) => r,
+            };
+            let (leader_host, leader_addr) = match resolved {
+                Ok(v) => v,
+                Err(e) => {
+                    debug!("[AeroMQ Broker] Follower {}/{} resolve leader {} failed: {}", topic, partition, leader_id, e);
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => break,
+                        _ = sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(2));
+                    continue;
+                }
+            };
 
-    req.extend_from_slice(&broker_id.to_be_bytes());
-    req.extend_from_slice(&(topic_bytes.len() as u16).to_be_bytes());
-    req.extend_from_slice(topic_bytes);
-    req.extend_from_slice(&partition.to_be_bytes());
-    req.extend_from_slice(&next_offset.to_be_bytes());
-    req.extend_from_slice(&65536u32.to_be_bytes()); // max_bytes
+            let connected = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => break,
+                c = crate::net::client::connect_data_plane(&leader_addr, &leader_host, &cfg.tls, &cfg.auth.token) => c,
+            };
+            match connected {
+                Ok(stream) => {
+                    conn = Some(stream);
+                    backoff = Duration::from_millis(100);
+                }
+                Err(e) => {
+                    debug!("[AeroMQ Broker] Follower {}/{} connect to {} failed: {:?}", topic, partition, leader_addr, e);
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => break,
+                        _ = sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(2));
+                    continue;
+                }
+            }
+        }
 
-    stream.write_all(&req).await?;
+        let stream = conn.as_mut().unwrap();
+        let next_offset = {
+            let guard = part_log.lock().await;
+            guard.next_offset
+        };
 
-    // 5. Read response header
-    let mut resp_header = [0u8; 3];
-    stream.read_exact(&mut resp_header).await?;
-    if resp_header[0] != 0xAE || resp_header[1] != 0x01 {
-        return Err("Invalid protocol magic in replica response".into());
+        let req = encode_replica_multi_fetch_frame(
+            broker_id,
+            &topic,
+            partition,
+            next_offset,
+            REPLICA_FETCH_MAX_BYTES,
+            REPLICA_FETCH_MAX_WAIT_MS,
+        );
+
+        let fetch_res: Result<Option<Vec<Vec<u8>>>, String> = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => break,
+            res = async {
+                stream.write_all(&req).await.map_err(|e| e.to_string())?;
+                let mut hdr = [0u8; 3];
+                stream.read_exact(&mut hdr).await.map_err(|e| e.to_string())?;
+                if hdr[0] != 0xAE || hdr[1] != 0x01 {
+                    return Err("Invalid protocol magic in replica response".to_string());
+                }
+                match hdr[2] {
+                    1 => Ok(None), // Empty (caught up after long-poll)
+                    2 => {
+                        let mut count_buf = [0u8; 4];
+                        stream.read_exact(&mut count_buf).await.map_err(|e| e.to_string())?;
+                        let count = u32::from_be_bytes(count_buf) as usize;
+                        let mut table = vec![0u8; count * 12];
+                        stream.read_exact(&mut table).await.map_err(|e| e.to_string())?;
+                        let mut lens = Vec::with_capacity(count);
+                        let mut total_bytes = 0usize;
+                        for chunk in table.chunks_exact(12) {
+                            let len = u32::from_be_bytes(chunk[8..12].try_into().unwrap()) as usize;
+                            total_bytes += len;
+                            lens.push(len);
+                        }
+                        let mut payload = vec![0u8; total_bytes];
+                        stream.read_exact(&mut payload).await.map_err(|e| e.to_string())?;
+                        let mut entries = Vec::with_capacity(count);
+                        let mut pos = 0;
+                        for len in lens {
+                            entries.push(payload[pos..pos + len].to_vec());
+                            pos += len;
+                        }
+                        Ok(Some(entries))
+                    }
+                    other => Err(format!("Unexpected replica fetch status {}", other)),
+                }
+            } => res,
+        };
+
+        match fetch_res {
+            Ok(Some(entries)) => {
+                if !entries.is_empty() {
+                    let count = entries.len();
+                    let mut guard = part_log.lock().await;
+                    if let Err(e) = guard.append_entries(&entries) {
+                        error!(
+                            "[AeroMQ Broker] Follower {}/{} local append failed: {:?}",
+                            topic, partition, e
+                        );
+                        conn = None;
+                    } else {
+                        debug!(
+                            "[AeroMQ Broker] Replicated {} entries to {}/{} from leader {} (new LEO={})",
+                            count, topic, partition, leader_id, guard.next_offset
+                        );
+                    }
+                }
+            }
+            Ok(None) => {
+                // Caught up after long-poll; immediately issue next long-poll on same connection.
+            }
+            Err(e) => {
+                debug!(
+                    "[AeroMQ Broker] Follower {}/{} fetch error (reconnecting): {}",
+                    topic, partition, e
+                );
+                conn = None;
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => break,
+                    _ = sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+            }
+        }
     }
-
-    let status = resp_header[2];
-    if status == 2 {
-        // Success with Data
-        let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf).await?;
-        let data_len = u32::from_be_bytes(len_buf) as usize;
-
-        let mut payload = vec![0u8; data_len];
-        stream.read_exact(&mut payload).await?;
-
-        // Append to local log
-        let mut guard = part_log.lock().await;
-        guard.append(&payload)?;
-        info!("[AeroMQ Broker] Replicated partition {}/{} offset {} from leader {} ({} bytes)", 
-            topic, partition, next_offset, leader_id, data_len);
-    }
-
-    Ok(())
 }

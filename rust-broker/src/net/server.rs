@@ -495,6 +495,53 @@ async fn handle_connection(
                     }
                 }
             }
+            5 => {
+                // Command 5: Replica Multi-entry Fetch with long polling (bypasses High-Watermark, reads up to LEO).
+                // Body: [replica_id(4)][topic_len(2)][topic][partition(4)][start_offset(8)][max_bytes(4)][max_wait_ms(4)]
+                let req = parse_replica_multi_fetch_body(&body)?;
+                let part_log = match &cached_partition {
+                    Some(((top, part), log)) if top.as_str() == req.topic && *part == req.partition => {
+                        log.clone()
+                    }
+                    _ => {
+                        let log = log_manager.get_partition(req.topic, req.partition).await?;
+                        cached_partition = Some(((req.topic.to_string(), req.partition), log.clone()));
+                        log
+                    }
+                };
+
+                let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(req.max_wait_ms as u64);
+                let notify = {
+                    let mut log_guard = part_log.lock().await;
+                    // Record follower progress immediately (may advance high watermark & wake acks=all producers).
+                    log_guard.update_follower_offset(req.replica_id, req.start_offset);
+                    log_guard.append_notify.clone().expect("partition always has a notify")
+                };
+
+                let data_opt = loop {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let res = {
+                        let mut log_guard = part_log.lock().await;
+                        let leo = log_guard.next_offset;
+                        log_guard.read_range_entries(req.start_offset, leo, req.max_bytes.max(1))?
+                    };
+                    if res.is_some() || tokio::time::Instant::now() >= deadline {
+                        break res;
+                    }
+                    let _ = tokio::time::timeout_at(deadline, notified).await;
+                };
+
+                match data_opt {
+                    Some((file, position, bytes_to_read, entries)) => {
+                        stream.send_with_file(&encode_multi_header(&entries), file, position, bytes_to_read).await?;
+                    }
+                    None => {
+                        stream.write_all(&encode_empty_response()).await?;
+                    }
+                }
+            }
             _ => return Err(format!("Unknown protocol command: {}", cmd).into()),
             }
         }
@@ -809,6 +856,36 @@ fn parse_replica_fetch_body(body: &[u8]) -> Result<ReplicaFetchRequest<'_>, Box<
     Ok(ReplicaFetchRequest { replica_id, topic, partition, start_offset, max_bytes })
 }
 
+/// Parsed fields of a Replica Multi Fetch (cmd=5) request body:
+/// `[replica_id(4)][topic_len(2)][topic][partition(4)][start_offset(8)][max_bytes(4)][max_wait_ms(4)]`
+#[derive(Debug)]
+struct ReplicaMultiFetchRequest<'a> {
+    replica_id: u32,
+    topic: &'a str,
+    partition: u32,
+    start_offset: u64,
+    max_bytes: u32,
+    max_wait_ms: u32,
+}
+
+fn parse_replica_multi_fetch_body(body: &[u8]) -> Result<ReplicaMultiFetchRequest<'_>, Box<dyn std::error::Error>> {
+    if body.len() < 26 {
+        return Err("Replica Multi Fetch body too short".into());
+    }
+    let replica_id = u32::from_be_bytes(body[0..4].try_into().unwrap());
+    let topic_len = u16::from_be_bytes(body[4..6].try_into().unwrap()) as usize;
+    if body.len() < 26 + topic_len {
+        return Err("Replica Multi Fetch topic length exceeds body size".into());
+    }
+    let topic = std::str::from_utf8(&body[6..6 + topic_len])?;
+    let partition = u32::from_be_bytes(body[6 + topic_len..10 + topic_len].try_into().unwrap());
+    let start_offset = u64::from_be_bytes(body[10 + topic_len..18 + topic_len].try_into().unwrap());
+    let max_bytes = u32::from_be_bytes(body[18 + topic_len..22 + topic_len].try_into().unwrap());
+    let max_wait_ms = u32::from_be_bytes(body[22 + topic_len..26 + topic_len].try_into().unwrap());
+
+    Ok(ReplicaMultiFetchRequest { replica_id, topic, partition, start_offset, max_bytes, max_wait_ms })
+}
+
 /// Encode a successful Produce response: `[magic(2)][status=0][offset(8)]`.
 fn encode_produce_ack(offset: u64) -> [u8; 11] {
     let mut resp = [0u8; 11];
@@ -1028,6 +1105,34 @@ mod tests {
         body[4..6].copy_from_slice(&255u16.to_be_bytes());
         let err = parse_replica_fetch_body(&body).unwrap_err();
         assert!(err.to_string().contains("topic length exceeds"));
+    }
+
+    #[test]
+    fn test_parse_replica_multi_fetch_body_round_trip() {
+        let topic = b"orders";
+        let mut body = Vec::new();
+        body.extend_from_slice(&7u32.to_be_bytes());
+        body.extend_from_slice(&(topic.len() as u16).to_be_bytes());
+        body.extend_from_slice(topic);
+        body.extend_from_slice(&2u32.to_be_bytes());
+        body.extend_from_slice(&12345u64.to_be_bytes());
+        body.extend_from_slice(&(1024u32 * 1024).to_be_bytes());
+        body.extend_from_slice(&500u32.to_be_bytes());
+
+        let req = parse_replica_multi_fetch_body(&body).expect("should parse valid replica multi fetch");
+        assert_eq!(req.replica_id, 7);
+        assert_eq!(req.topic, "orders");
+        assert_eq!(req.partition, 2);
+        assert_eq!(req.start_offset, 12345);
+        assert_eq!(req.max_bytes, 1024 * 1024);
+        assert_eq!(req.max_wait_ms, 500);
+    }
+
+    #[test]
+    fn test_parse_replica_multi_fetch_body_too_short() {
+        let body = vec![0u8; 20];
+        let err = parse_replica_multi_fetch_body(&body).unwrap_err();
+        assert!(err.to_string().contains("too short"));
     }
 
     #[test]

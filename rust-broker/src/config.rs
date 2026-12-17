@@ -35,6 +35,9 @@ pub struct BrokerConfig {
     pub replica_selector: String,
     /// Consumer-group coordinator: delay before the first rebalance of an empty group completes.
     pub group_initial_rebalance_delay_ms: u64,
+    /// Minimum number of in-sync replicas required for `acks=all` (-1) produce requests.
+    /// Can be overridden per topic via topic config `min.insync.replicas`.
+    pub min_insync_replicas: usize,
 
     pub storage: StorageConfig,
     pub tiered_storage: crate::storage::TieredStorageConfig,
@@ -78,6 +81,49 @@ pub struct StorageConfig {
     pub max_open_segment_files: usize,
     /// Seconds without traffic before a partition goes dormant (fds closed, L1 index dropped). 0 disables.
     pub partition_idle_secs: u64,
+    /// Durability fsync policy for active segment writes: "none", "every_append", "interval_ms", or "interval_ms:<N>".
+    pub fsync_policy: String,
+    /// Interval in milliseconds when `fsync_policy = "interval_ms"`.
+    pub fsync_interval_ms: u64,
+    /// Optional CRC32C verification of Magic-2 Kafka RecordBatches on read (Fetch).
+    pub verify_crc_on_read: bool,
+}
+
+/// Active-segment durability policy controlling when `File::sync_data()` is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FsyncPolicy {
+    /// Rely on OS page-cache writeback (highest throughput).
+    #[default]
+    None,
+    /// Call `sync_data()` after every append / batch append.
+    EveryAppend,
+    /// Call `sync_data()` at most once every N milliseconds on append.
+    IntervalMs(u64),
+}
+
+impl FsyncPolicy {
+    pub fn parse(s: &str, default_interval_ms: u64) -> Self {
+        let trimmed = s.trim().to_ascii_lowercase();
+        match trimmed.as_str() {
+            "" | "none" | "off" | "disabled" => FsyncPolicy::None,
+            "every_append" | "always" | "sync" => FsyncPolicy::EveryAppend,
+            "interval_ms" | "interval" => FsyncPolicy::IntervalMs(default_interval_ms.max(1)),
+            other => {
+                if let Some(rest) = other.strip_prefix("interval_ms:") {
+                    if let Ok(ms) = rest.trim().parse::<u64>() {
+                        return if ms == 0 { FsyncPolicy::None } else { FsyncPolicy::IntervalMs(ms) };
+                    }
+                }
+                FsyncPolicy::None
+            }
+        }
+    }
+}
+
+impl StorageConfig {
+    pub fn resolved_fsync_policy(&self) -> FsyncPolicy {
+        FsyncPolicy::parse(&self.fsync_policy, self.fsync_interval_ms)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -135,6 +181,7 @@ impl Default for BrokerConfig {
             rack: None,
             replica_selector: "rack_aware".to_string(),
             group_initial_rebalance_delay_ms: 3000,
+            min_insync_replicas: 1,
             storage: StorageConfig::default(),
             tiered_storage: crate::storage::TieredStorageConfig::default(),
             tls: TlsConfig::default(),
@@ -165,6 +212,9 @@ impl Default for StorageConfig {
             drop_cache_after_writeback: false,
             max_open_segment_files: crate::log::fd_pool::DEFAULT_CAPACITY,
             partition_idle_secs: 300,
+            fsync_policy: "none".to_string(),
+            fsync_interval_ms: 1000,
+            verify_crc_on_read: false,
         }
     }
 }

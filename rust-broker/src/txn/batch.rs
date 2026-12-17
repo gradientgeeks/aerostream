@@ -21,6 +21,40 @@ pub fn is_magic2(data: &[u8]) -> bool {
     data.len() >= BATCH_HEADER_LEN && data[16] == 2
 }
 
+/// Verifies the CRC32C checksum of a single Magic-2 Kafka RecordBatch.
+/// The CRC covers bytes `[21..]` (from `attributes` through the end of `records`).
+/// Returns `Ok(())` if valid, `Err(())` if malformed or CRC mismatches.
+pub fn verify_crc(batch: &[u8]) -> Result<(), ()> {
+    if !is_magic2(batch) {
+        return Err(());
+    }
+    let blen = i32::from_be_bytes(batch[8..12].try_into().map_err(|_| ())?);
+    if blen < 49 {
+        return Err(());
+    }
+    let total = 12usize.saturating_add(blen as usize);
+    if batch.len() != total {
+        return Err(());
+    }
+    let stored_crc = u32::from_be_bytes(batch[17..21].try_into().map_err(|_| ())?);
+    let computed_crc = crc32c(&batch[21..]);
+    if stored_crc == computed_crc {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+/// Verifies CRC32C checksums of all concatenated Magic-2 batches in `payload`.
+/// Returns `Ok(())` if every batch is valid, `Err(())` if any batch is truncated or corrupt.
+pub fn verify_payload_crcs(payload: &[u8]) -> Result<(), ()> {
+    let batches = split_batches(payload).ok_or(())?;
+    for b in batches {
+        verify_crc(b)?;
+    }
+    Ok(())
+}
+
 pub fn attributes(data: &[u8]) -> i16 {
     i16::from_be_bytes([data[21], data[22]])
 }
