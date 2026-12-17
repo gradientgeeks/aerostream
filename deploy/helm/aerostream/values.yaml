@@ -141,6 +141,7 @@ broker:
   ports:
     data: 9091     # native zero-copy (sendfile) data plane
     kafka: 9092    # Kafka wire protocol
+    metrics: 9101  # Prometheus /metrics, /healthz, /readyz
 
   # Brokers advertise their POD IP to clients (there is no separate advertised.listeners),
   # so Kafka clients must run inside the cluster / pod network. IPv4 only.
@@ -250,6 +251,17 @@ broker:
   podDisruptionBudget:
     enabled: true
     maxUnavailable: 1
+
+# Prometheus metrics & Prometheus Operator ServiceMonitor integration.
+metrics:
+  serviceMonitor:
+    enabled: false
+    # Namespace where the ServiceMonitor is created (defaults to the release namespace).
+    namespace: ""
+    interval: 30s
+    scrapeTimeout: 10s
+    # Extra labels to match your Prometheus Operator serviceMonitorSelector.
+    additionalLabels: {}
 
 # Optional smoke test: `helm test <release>`.
 tests:

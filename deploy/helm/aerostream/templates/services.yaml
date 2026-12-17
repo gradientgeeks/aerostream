@@ -7,6 +7,7 @@ metadata:
   labels:
     {{- include "aerostream.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
+    aerostream.io/headless: "true"
 spec:
   clusterIP: None
   publishNotReadyAddresses: true
@@ -54,6 +55,7 @@ metadata:
   labels:
     {{- include "aerostream.labels" . | nindent 4 }}
     app.kubernetes.io/component: broker
+    aerostream.io/headless: "true"
 spec:
   clusterIP: None
   publishNotReadyAddresses: true
@@ -62,6 +64,7 @@ spec:
   ports:
     - {name: data, port: {{ .Values.broker.ports.data }}, targetPort: data}
     - {name: kafka, port: {{ .Values.broker.ports.kafka }}, targetPort: kafka}
+    - {name: metrics, port: {{ .Values.broker.ports.metrics }}, targetPort: metrics}
 ---
 # Client bootstrap Service: point Kafka clients at <name>:9092 and read the broker list from Metadata.
 apiVersion: v1
@@ -82,3 +85,4 @@ spec:
   ports:
     - {name: kafka, port: {{ .Values.broker.ports.kafka }}, targetPort: kafka}
     - {name: data, port: {{ .Values.broker.ports.data }}, targetPort: data}
+    - {name: metrics, port: {{ .Values.broker.ports.metrics }}, targetPort: metrics}

@@ -86,6 +86,7 @@ spec:
                 --host "${POD_IP}"
                 --data-port {{ .Values.broker.ports.data }}
                 --kafka-port {{ .Values.broker.ports.kafka }}
+                --metrics-port {{ .Values.broker.ports.metrics }}
                 --controller "{{ if .Values.tls.enabled }}https{{ else }}http{{ end }}://{{ include "aerostream.controller.service" . }}:{{ .Values.controller.ports.grpc }}"
                 --storage-dir /data
               )
@@ -110,16 +111,17 @@ spec:
           ports:
             - {name: data, containerPort: {{ .Values.broker.ports.data }}}
             - {name: kafka, containerPort: {{ .Values.broker.ports.kafka }}}
+            - {name: metrics, containerPort: {{ .Values.broker.ports.metrics }}}
           startupProbe:
-            tcpSocket: {port: kafka}
+            httpGet: {path: /healthz, port: metrics}
             periodSeconds: 2
             failureThreshold: 60
           livenessProbe:
-            tcpSocket: {port: kafka}
+            httpGet: {path: /healthz, port: metrics}
             periodSeconds: 10
             timeoutSeconds: 3
           readinessProbe:
-            tcpSocket: {port: kafka}
+            httpGet: {path: /readyz, port: metrics}
             periodSeconds: 5
             timeoutSeconds: 2
           {{- with .Values.broker.resources }}

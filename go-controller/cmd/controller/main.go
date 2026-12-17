@@ -212,7 +212,7 @@ func main() {
 	// Run HTTP server
 	go func() {
 		log.Printf("[AeroMQ Controller] HTTP API server listening on %s", cfg.HTTPAddr)
-		if err := http.ListenAndServe(cfg.HTTPAddr, nil); err != nil {
+		if err := http.ListenAndServe(cfg.HTTPAddr, restServer.InstrumentHandler(http.DefaultServeMux)); err != nil {
 			log.Printf("HTTP server error: %v", err)
 		}
 	}()

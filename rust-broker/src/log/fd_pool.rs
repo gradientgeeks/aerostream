@@ -28,6 +28,8 @@ pub struct FdPool {
     stripes: Vec<Mutex<Stripe>>,
     per_stripe_cap: AtomicUsize,
     next_slot: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
     opens: AtomicU64,
     evictions: AtomicU64,
 }
@@ -36,6 +38,8 @@ pub struct FdPool {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FdPoolStats {
     pub open: usize,
+    pub hits: u64,
+    pub misses: u64,
     pub opens: u64,
     pub evictions: u64,
 }
@@ -46,6 +50,8 @@ impl FdPool {
             stripes: (0..STRIPES).map(|_| Mutex::new(Stripe::default())).collect(),
             per_stripe_cap: AtomicUsize::new(Self::stripe_cap(capacity)),
             next_slot: AtomicU64::new(1),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             opens: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
         }
@@ -80,9 +86,11 @@ impl FdPool {
         {
             let mut s = self.stripe(slot).lock().unwrap();
             if let Some(f) = Self::touch(&mut s, slot) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(f);
             }
         }
+        self.misses.fetch_add(1, Ordering::Relaxed);
         let file = Arc::new(OpenOptions::new().create(true).read(true).write(true).open(path)?);
         self.opens.fetch_add(1, Ordering::Relaxed);
 
@@ -140,6 +148,8 @@ impl FdPool {
         let open = self.stripes.iter().map(|s| s.lock().unwrap().map.len()).sum();
         FdPoolStats {
             open,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
             opens: self.opens.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
         }

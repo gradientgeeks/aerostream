@@ -18,6 +18,8 @@ pub struct BrokerConfig {
     pub data_port: i32,
     /// TCP port for Kafka wire protocol operations.
     pub kafka_port: i32,
+    /// HTTP port for Prometheus `/metrics`, `/healthz`, and `/readyz` (0 disables).
+    pub metrics_port: u16,
     /// gRPC endpoint of the Go control plane.
     pub controller: String,
     /// Path to store physical partition log files (defaults to ./data/broker_{id}).
@@ -128,6 +130,7 @@ impl Default for BrokerConfig {
             host: "127.0.0.1".to_string(),
             data_port: 9091,
             kafka_port: 9093,
+            metrics_port: 9101,
             controller: "http://127.0.0.1:8001".to_string(),
             storage_dir: None,
             shard_threads: 0,

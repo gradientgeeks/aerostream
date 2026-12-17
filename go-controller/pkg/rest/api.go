@@ -38,6 +38,7 @@ type Server struct {
 	connectorManager *connect.ConnectorManager
 	streamEngine     *streams.Engine
 	streamsOnce      sync.Once
+	httpMetrics      *httpMetrics
 }
 
 func NewServer(raftNode *consensus.RaftNode, httpAddr string, registry ...*schemaregistry.Registry) *Server {
@@ -54,6 +55,7 @@ func NewServer(raftNode *consensus.RaftNode, httpAddr string, registry ...*schem
 		aclManager:       auth.NewAclManager(),
 		transformEngine:  transform.NewEngine(),
 		connectorManager: connect.NewManager(),
+		httpMetrics:      newHTTPMetrics(),
 	}
 	srv.initStreams()
 	return srv
@@ -103,6 +105,9 @@ func (s *Server) enableCORS(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/metrics", s.handleMetrics)
+	mux.HandleFunc("/healthz", s.handleHealthz)
+	mux.HandleFunc("/readyz", s.handleReadyz)
 	s.registerDataplaneRoutes(mux)
 	mux.HandleFunc("/api/cluster", s.handleCluster)
 	mux.HandleFunc("/api/brokers", s.handleBrokers)
