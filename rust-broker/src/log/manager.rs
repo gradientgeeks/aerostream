@@ -94,9 +94,10 @@ pub struct PartitionLog {
     pub dirty_ratio_threshold: f64,
     pub tombstone_retention: std::time::Duration,
 
-    // Tiered storage offloader and provider
+    // Tiered storage offloader, provider, and bounded local read-through cache
     pub offload_tx: Option<tokio::sync::mpsc::Sender<crate::storage::offloader::OffloadTask>>,
     pub tiered_provider: Option<Arc<dyn crate::storage::TieredStorageProvider>>,
+    pub cold_cache: Arc<crate::storage::ColdSegmentCache>,
 
     // High-Watermark and replica tracking
     pub high_watermark: u64,
@@ -280,6 +281,10 @@ impl PartitionLog {
             tombstone_retention: std::time::Duration::from_secs(86400),
             offload_tx: None,
             tiered_provider: None,
+            cold_cache: Arc::new(crate::storage::ColdSegmentCache::new(
+                base_dir.join("cold_cache").join(format!("broker_{}", broker_id)),
+                crate::storage::DEFAULT_MAX_COLD_CACHE_BYTES,
+            )),
             high_watermark: 0,
             replica_offsets: HashMap::new(),
             replica_ids: Vec::new(),
@@ -775,22 +780,20 @@ impl PartitionLog {
     fn find_cold_segment(&self, start_offset: u64) -> io::Result<Option<LogSegment>> {
         let cold_dir = self.cold_dir();
 
-        if !cold_dir.exists() {
-            return Ok(None);
-        }
-
-        let mut base_offsets = Vec::new();
-        for entry in fs::read_dir(&cold_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(ext) = path.extension() {
-                    if ext == "log" {
-                        if let Some(stem) = path.file_stem() {
-                            if let Some(name_str) = stem.to_str() {
-                                if name_str.len() == 20 {
-                                    if let Ok(offset) = name_str.parse::<u64>() {
-                                        base_offsets.push(offset);
+        if cold_dir.exists() {
+            let mut base_offsets = Vec::new();
+            for entry in fs::read_dir(&cold_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_file() {
+                    if let Some(ext) = path.extension() {
+                        if ext == "log" {
+                            if let Some(stem) = path.file_stem() {
+                                if let Some(name_str) = stem.to_str() {
+                                    if name_str.len() == 20 {
+                                        if let Ok(offset) = name_str.parse::<u64>() {
+                                            base_offsets.push(offset);
+                                        }
                                     }
                                 }
                             }
@@ -798,43 +801,59 @@ impl PartitionLog {
                     }
                 }
             }
-        }
 
-        if base_offsets.is_empty() {
-            return Ok(None);
-        }
+            if !base_offsets.is_empty() {
+                base_offsets.sort_unstable();
 
-        base_offsets.sort_unstable();
+                let mut low = 0;
+                let mut high = base_offsets.len() - 1;
+                let mut found_offset = None;
 
-        let mut low = 0;
-        let mut high = base_offsets.len() - 1;
-        let mut found_offset = None;
-
-        while low <= high {
-            let mid = low + (high - low) / 2;
-            let mid_base = base_offsets[mid];
-            if mid_base <= start_offset {
-                found_offset = Some(mid_base);
-                low = mid + 1;
-            } else {
-                if mid == 0 {
-                    break;
+                while low <= high {
+                    let mid = low + (high - low) / 2;
+                    let mid_base = base_offsets[mid];
+                    if mid_base <= start_offset {
+                        found_offset = Some(mid_base);
+                        low = mid + 1;
+                    } else {
+                        if mid == 0 {
+                            break;
+                        }
+                        high = mid - 1;
+                    }
                 }
-                high = mid - 1;
+
+                if let Some(offset) = found_offset {
+                    let log_path = cold_dir.join(format!("{:020}.log", offset));
+                    let idx_path = cold_dir.join(format!("{:020}.idx", offset));
+                    if log_path.exists() && idx_path.exists() {
+                        return Ok(Some(LogSegment {
+                            base_offset: offset,
+                            log_path,
+                            idx_path,
+                        }));
+                    }
+                }
             }
         }
 
-        if let Some(offset) = found_offset {
-            let log_path = cold_dir.join(format!("{:020}.log", offset));
-            let idx_path = cold_dir.join(format!("{:020}.idx", offset));
-            Ok(Some(LogSegment {
-                base_offset: offset,
-                log_path,
-                idx_path,
-            }))
-        } else {
-            Ok(None)
+        // Not present in local cold_dir: read through from remote tiered storage into the bounded cold cache.
+        if let Some(ref provider) = self.tiered_provider {
+            if let Some((base_offset, log_path, idx_path)) = self.cold_cache.fetch_remote_segment(
+                Arc::clone(provider),
+                &self.topic,
+                self.partition,
+                start_offset,
+            )? {
+                return Ok(Some(LogSegment {
+                    base_offset,
+                    log_path,
+                    idx_path,
+                }));
+            }
         }
+
+        Ok(None)
     }
 
     /// Read data starting from a specific offset.
@@ -1111,9 +1130,10 @@ pub struct LogManager {
     pub dirty_ratio_threshold: f64,
     pub tombstone_retention: std::time::Duration,
 
-    // Tiered storage offloader and provider
+    // Tiered storage offloader, provider, and bounded read-through cache
     pub offload_tx: Option<tokio::sync::mpsc::Sender<crate::storage::offloader::OffloadTask>>,
     pub tiered_provider: Option<Arc<dyn crate::storage::TieredStorageProvider>>,
+    pub cold_cache: Arc<crate::storage::ColdSegmentCache>,
 
     // Paced writeback (see PartitionLog::write_back_progress)
     pub writeback_bytes: u64,
@@ -1131,8 +1151,13 @@ pub struct LogManager {
 
 impl LogManager {
     pub fn new<P: AsRef<Path>>(base_dir: P, broker_id: u32) -> Self {
+        let base_path = base_dir.as_ref().to_path_buf();
+        let cold_cache = Arc::new(crate::storage::ColdSegmentCache::new(
+            base_path.join("cold_cache").join(format!("broker_{}", broker_id)),
+            crate::storage::DEFAULT_MAX_COLD_CACHE_BYTES,
+        ));
         Self {
-            base_dir: base_dir.as_ref().to_path_buf(),
+            base_dir: base_path,
             broker_id,
             max_segment_size: 210, // 210 bytes default for testing/prototype segment rolling
             max_retention_size: Some(256 * 1024), // 256KB default
@@ -1142,6 +1167,7 @@ impl LogManager {
             tombstone_retention: std::time::Duration::from_secs(86400),
             offload_tx: None,
             tiered_provider: None,
+            cold_cache,
             writeback_bytes: 0,
             drop_cache_after_writeback: false,
             append_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1192,6 +1218,15 @@ impl LogManager {
     ) -> Self {
         self.tiered_provider = Some(provider);
         self.offload_tx = Some(offload_tx);
+        self
+    }
+
+    /// Configures the maximum local disk budget (bytes) for the LRU remote segment read-through cache.
+    pub fn with_cold_cache_bytes(mut self, max_bytes: u64) -> Self {
+        self.cold_cache = Arc::new(crate::storage::ColdSegmentCache::new(
+            self.base_dir.join("cold_cache").join(format!("broker_{}", self.broker_id)),
+            max_bytes,
+        ));
         self
     }
 
@@ -1328,6 +1363,7 @@ impl LogManager {
         log.tombstone_retention = self.tombstone_retention;
         log.offload_tx = self.offload_tx.clone();
         log.tiered_provider = self.tiered_provider.clone();
+        log.cold_cache = Arc::clone(&self.cold_cache);
         log.writeback_bytes = self.writeback_bytes;
         log.drop_cache_after_writeback = self.drop_cache_after_writeback;
         // Each partition gets its own Notify. A single shared Notify would mean every append to any
@@ -1676,5 +1712,96 @@ mod tests {
         let (_, _, _, entries) = log.read_range_entries(3, 10, 30).unwrap().unwrap();
         assert_eq!(entries, vec![(3, 13), (4, 14)]);
         assert!(log.read_range_entries(10, 10, 1 << 20).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn tiered_storage_offload_evict_and_remote_read_through() {
+        use std::os::unix::fs::FileExt;
+        use crate::storage::{LocalStorageProvider, TieredStorageOffloader, TieredStorageProvider};
+
+        let dir = tempfile::tempdir().unwrap();
+        let broker_dir = dir.path().join("broker");
+        let remote_dir = dir.path().join("remote_tiered");
+
+        let provider: Arc<dyn TieredStorageProvider> = Arc::new(LocalStorageProvider::new(&remote_dir));
+        let (offload_tx, offload_rx) = tokio::sync::mpsc::channel(32);
+        let offloader = TieredStorageOffloader::new(Arc::clone(&provider), offload_rx);
+        let offloader_handle = offloader.spawn();
+
+        // Small segment size (120B) and small retention (200B) so sealed segments roll,
+        // offload to remote storage, get evicted from cold_dir, and get deleted from local active segments.
+        let manager = LogManager::new(&broker_dir, 1)
+            .with_limits(120, Some(200), None)
+            .with_cold_cache_bytes(1024 * 1024)
+            .with_tiered_storage(Arc::clone(&provider), offload_tx);
+
+        let part = manager.get_partition("tiered_orders", 0).await.unwrap();
+        let payloads: Vec<Vec<u8>> = (0..12u8).map(|i| vec![0x40 + i; 50]).collect();
+        {
+            let mut log = part.lock().await;
+            for p in &payloads {
+                log.append(p).unwrap();
+            }
+            // Force retention cleanup so old segments are evicted locally.
+            log.clean_retention().unwrap();
+            assert!(
+                log.segments[0].base_offset > 0,
+                "expected earliest local segment to have rolled past offset 0"
+            );
+        }
+
+        // Wait for background archive thread + offloader to upload offset 0 and evict local cold_dir copy.
+        let seg0_log_key = crate::storage::OffloadTask::segment_key("tiered_orders", 0, 0, "log");
+        let seg0_idx_key = crate::storage::OffloadTask::segment_key("tiered_orders", 0, 0, "idx");
+        let cold_seg0_log = broker_dir
+            .join("cold_storage")
+            .join("broker_1")
+            .join("tiered_orders")
+            .join("partition_0")
+            .join("00000000000000000000.log");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if provider.exists(&seg0_log_key).await.unwrap()
+                && provider.exists(&seg0_idx_key).await.unwrap()
+                && !cold_seg0_log.exists()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(provider.exists(&seg0_log_key).await.unwrap(), "segment 0 .log should be in remote tiered storage");
+        assert!(provider.exists(&seg0_idx_key).await.unwrap(), "segment 0 .idx should be in remote tiered storage");
+        assert!(!cold_seg0_log.exists(), "local cold_dir copy of segment 0 should be evicted after upload");
+
+        // Read offset 0: must transparently fetch from remote tiered storage into cold_cache.
+        {
+            let mut log = part.lock().await;
+            let (f, pos, len) = log.read_from_offset(0, 4096).unwrap().expect("expected remote read-through hit");
+            assert_eq!(len as usize, payloads[0].len());
+            let mut buf = vec![0u8; len as usize];
+            f.read_exact_at(&mut buf, pos).unwrap();
+            assert_eq!(buf, payloads[0]);
+
+            // Cache should have recorded 1 miss and 0 hits so far.
+            let st1 = log.cold_cache.stats();
+            assert_eq!(st1.misses, 1);
+            assert_eq!(st1.hits, 0);
+            assert_eq!(st1.entries, 1);
+
+            // Second read of offset 0 (via read_range) should hit the local cold cache!
+            let (f2, pos2, len2, _) = log.read_range(0, 1, 4096).unwrap().expect("expected cached read");
+            let mut buf2 = vec![0u8; len2 as usize];
+            f2.read_exact_at(&mut buf2, pos2).unwrap();
+            assert_eq!(buf2, payloads[0]);
+
+            let st2 = log.cold_cache.stats();
+            assert_eq!(st2.misses, 1, "second read should not re-download from remote storage");
+            assert_eq!(st2.hits, 1, "second read should hit cold cache");
+        }
+
+        drop(part);
+        drop(manager);
+        offloader_handle.await.unwrap();
     }
 }

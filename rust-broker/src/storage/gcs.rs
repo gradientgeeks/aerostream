@@ -66,11 +66,21 @@ impl GcsStorageProvider {
             format!("{}/{}", clean_prefix, clean_key)
         }
     }
+
+    fn ensure_mock_mode(&self) -> Result<(), StorageError> {
+        if !self.config.mock_mode {
+            return Err(StorageError::Config(
+                "native GCS SDK transport is not yet enabled; set mock_mode = true for in-memory testing or use the S3/local provider".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl TieredStorageProvider for GcsStorageProvider {
     async fn put_segment(&self, key: &str, data: &[u8]) -> Result<(), StorageError> {
+        self.ensure_mock_mode()?;
         let full = self.full_key(key);
         let mut store = self.mock_store.write().await;
         store.insert(full, data.to_vec());
@@ -78,6 +88,7 @@ impl TieredStorageProvider for GcsStorageProvider {
     }
 
     async fn get_segment(&self, key: &str) -> Result<Vec<u8>, StorageError> {
+        self.ensure_mock_mode()?;
         let full = self.full_key(key);
         let store = self.mock_store.read().await;
         store
@@ -87,6 +98,7 @@ impl TieredStorageProvider for GcsStorageProvider {
     }
 
     async fn delete_segment(&self, key: &str) -> Result<(), StorageError> {
+        self.ensure_mock_mode()?;
         let full = self.full_key(key);
         let mut store = self.mock_store.write().await;
         store.remove(&full);
@@ -94,12 +106,14 @@ impl TieredStorageProvider for GcsStorageProvider {
     }
 
     async fn exists(&self, key: &str) -> Result<bool, StorageError> {
+        self.ensure_mock_mode()?;
         let full = self.full_key(key);
         let store = self.mock_store.read().await;
         Ok(store.contains_key(&full))
     }
 
     async fn list_segments(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+        self.ensure_mock_mode()?;
         let full_prefix = self.full_key(prefix);
         let store = self.mock_store.read().await;
         let mut keys: Vec<String> = store
@@ -153,5 +167,22 @@ mod tests {
 
         provider.delete_segment(key).await.unwrap();
         assert!(!provider.exists(key).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_gcs_provider_rejects_non_mock_mode() {
+        let cfg = GcsConfig {
+            bucket: "prod-gcs-bucket".to_string(),
+            prefix: String::new(),
+            service_account_path: None,
+            endpoint: None,
+            mock_mode: false,
+        };
+        let provider = GcsStorageProvider::new(cfg);
+        assert!(matches!(provider.put_segment("k", b"v").await, Err(StorageError::Config(_))));
+        assert!(matches!(provider.get_segment("k").await, Err(StorageError::Config(_))));
+        assert!(matches!(provider.delete_segment("k").await, Err(StorageError::Config(_))));
+        assert!(matches!(provider.exists("k").await, Err(StorageError::Config(_))));
+        assert!(matches!(provider.list_segments("").await, Err(StorageError::Config(_))));
     }
 }
