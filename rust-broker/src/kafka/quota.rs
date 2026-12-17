@@ -231,10 +231,11 @@ pub fn response_not_delayed(api_key: i16, api_version: i16) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RequestCtx {
     pub client_id: String,
     pub user: String,
+    pub peer_ip: String,
     /// Throttle already owed from earlier request-time usage.
     pub base_throttle_ms: u32,
     /// Final throttle decided while handling this request.
@@ -242,11 +243,18 @@ pub struct RequestCtx {
     pub sasl_state: crate::kafka::sasl::SaslState,
 }
 
+impl Default for RequestCtx {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
+
 impl RequestCtx {
     pub fn new(client_id: Option<&str>, user: Option<&str>) -> Self {
         Self {
             client_id: client_id.unwrap_or("").to_string(),
             user: user.unwrap_or("ANONYMOUS").to_string(),
+            peer_ip: "*".to_string(),
             base_throttle_ms: 0,
             throttle_ms: 0,
             sasl_state: crate::kafka::sasl::SaslState::default(),

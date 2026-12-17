@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tracing::warn;
 
+use super::acl::{self, AclOperation, ResourceType, CLUSTER_RESOURCE_NAME};
 use super::codec::{first_flexible_version, CodecResult, Rd, Wr};
 use super::group_api;
 use super::groups::GroupCoordinator;
@@ -20,6 +21,8 @@ pub const E_NONE: i16 = 0;
 pub const E_OFFSET_OUT_OF_RANGE: i16 = 1;
 pub const E_UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 pub const E_INVALID_TOPIC: i16 = 17;
+pub const E_TOPIC_AUTHORIZATION_FAILED: i16 = 29;
+pub const E_CLUSTER_AUTHORIZATION_FAILED: i16 = 31;
 pub const E_INVALID_PARTITIONS: i16 = 37;
 pub const E_INVALID_REPLICATION_FACTOR: i16 = 38;
 pub const E_INVALID_REPLICA_ASSIGNMENT: i16 = 39;
@@ -205,6 +208,22 @@ pub async fn dispatch(
     client_id: &str,
     body: &[u8],
 ) -> Option<Result<Vec<u8>, String>> {
+    dispatch_with_auth(st, &st.cfg, api_key, version, correlation_id, client_id, "ANONYMOUS", "*", body).await
+}
+
+/// Like `dispatch`, but enforces ACLs against `cfg`, `principal`, and `host`.
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_with_auth(
+    st: &Arc<AdminState>,
+    cfg: &BrokerConfig,
+    api_key: i16,
+    version: i16,
+    correlation_id: i32,
+    client_id: &str,
+    principal: &str,
+    host: &str,
+    body: &[u8],
+) -> Option<Result<Vec<u8>, String>> {
     let (lo, hi) = supported_range(api_key)?;
     if version < lo || version > hi {
         return Some(Err(format!("unsupported version {version} for api {api_key}")));
@@ -215,15 +234,15 @@ pub async fn dispatch(
         return Some(Err(e));
     }
     let res = match api_key {
-        2 => list_offsets(st, version, &mut rd).await,
-        19 => create_topics(st, version, &mut rd).await,
-        20 => delete_topics(st, version, &mut rd).await,
-        32 => describe_configs(st, version, &mut rd).await,
-        33 => alter_configs(st, version, &mut rd, false).await,
-        44 => alter_configs(st, version, &mut rd, true).await,
-        37 => create_partitions(st, version, &mut rd).await,
-        43 => elect_leaders(st, version, &mut rd).await,
-        60 => describe_cluster(st, version, &mut rd).await,
+        2 => list_offsets(st, cfg, principal, host, version, &mut rd).await,
+        19 => create_topics(st, cfg, principal, host, version, &mut rd).await,
+        20 => delete_topics(st, cfg, principal, host, version, &mut rd).await,
+        32 => describe_configs(st, cfg, principal, host, version, &mut rd).await,
+        33 => alter_configs(st, cfg, principal, host, version, &mut rd, false).await,
+        44 => alter_configs(st, cfg, principal, host, version, &mut rd, true).await,
+        37 => create_partitions(st, cfg, principal, host, version, &mut rd).await,
+        43 => elect_leaders(st, cfg, principal, host, version, &mut rd).await,
+        60 => describe_cluster(st, cfg, principal, host, version, &mut rd).await,
         8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 42 => group_api::handle(st, api_key, version, &mut rd, client_id).await,
         _ => return None,
     };
@@ -360,7 +379,14 @@ struct NewTopic {
     configs: Vec<(String, Option<String>)>,
 }
 
-async fn create_topics(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecResult<Vec<u8>> {
+async fn create_topics(
+    st: &Arc<AdminState>,
+    cfg: &BrokerConfig,
+    principal: &str,
+    host: &str,
+    v: i16,
+    rd: &mut Rd<'_>,
+) -> CodecResult<Vec<u8>> {
     let mut topics = Vec::new();
     for _ in 0..rd.arr()? {
         let name = rd.str()?;
@@ -396,7 +422,23 @@ async fn create_topics(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecRe
     let mut mutated = false;
     let mut seen = std::collections::HashSet::new();
 
+    let cluster_create_ok = !cfg.auth.acl_enabled
+        || acl::authorize(cfg, principal, host, ResourceType::Cluster, CLUSTER_RESOURCE_NAME, AclOperation::Create);
+
     for t in topics {
+        if !cluster_create_ok
+            && !acl::authorize(cfg, principal, host, ResourceType::Topic, &t.name, AclOperation::Create)
+        {
+            results.push((
+                t.name,
+                E_TOPIC_AUTHORIZATION_FAILED,
+                Some("Topic authorization failed for CreateTopics".into()),
+                -1,
+                -1,
+                vec![],
+            ));
+            continue;
+        }
         let (code, msg) = validate_new_topic(st, &snap, &t, &mut seen);
         let (mut code, mut msg) = (code, msg);
         let (mut np, mut rf) = (t.partitions, t.rf);
@@ -552,7 +594,14 @@ fn validate_new_topic(
 // DeleteTopics (20)
 // ---------------------------------------------------------------------------
 
-async fn delete_topics(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecResult<Vec<u8>> {
+async fn delete_topics(
+    st: &Arc<AdminState>,
+    cfg: &BrokerConfig,
+    principal: &str,
+    host: &str,
+    v: i16,
+    rd: &mut Rd<'_>,
+) -> CodecResult<Vec<u8>> {
     let mut targets: Vec<(Option<String>, [u8; 16])> = Vec::new();
     if v >= 6 {
         for _ in 0..rd.arr()? {
@@ -581,6 +630,9 @@ async fn delete_topics(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecRe
         let (code, msg) = match &resolved {
             None => (E_UNKNOWN_TOPIC_ID, Some("This server does not host this topic ID.".to_string())),
             Some(n) if !valid_topic_name(n) => (E_INVALID_TOPIC, Some("Invalid topic name".to_string())),
+            Some(n) if !acl::authorize(cfg, principal, host, ResourceType::Topic, n, AclOperation::Delete) => {
+                (E_TOPIC_AUTHORIZATION_FAILED, Some("Topic authorization failed for DeleteTopics".to_string()))
+            }
             Some(n) => match &st.ctl {
                 None => (E_NOT_CONTROLLER, Some("no controller connection".to_string())),
                 Some(c) => {
@@ -660,7 +712,14 @@ fn broker_configs(st: &AdminState) -> Vec<ConfigEntry> {
     v
 }
 
-async fn describe_configs(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecResult<Vec<u8>> {
+async fn describe_configs(
+    st: &Arc<AdminState>,
+    cfg: &BrokerConfig,
+    principal: &str,
+    host: &str,
+    v: i16,
+    rd: &mut Rd<'_>,
+) -> CodecResult<Vec<u8>> {
     struct Res {
         ty: i8,
         name: String,
@@ -695,6 +754,9 @@ async fn describe_configs(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> Code
     w.arr(resources.len());
     for r in resources {
         let (code, msg, entries): (i16, Option<String>, Vec<ConfigEntry>) = match r.ty {
+            RES_TOPIC if !acl::authorize(cfg, principal, host, ResourceType::Topic, &r.name, AclOperation::DescribeConfigs) => {
+                (E_TOPIC_AUTHORIZATION_FAILED, Some("Topic authorization failed for DescribeConfigs".into()), vec![])
+            }
             RES_TOPIC => match snap.topics.get(&r.name) {
                 None => (E_UNKNOWN_TOPIC_OR_PARTITION, Some(format!("Topic '{}' not found.", r.name)), vec![]),
                 Some(ti) => {
@@ -713,6 +775,9 @@ async fn describe_configs(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> Code
                     (E_NONE, None, entries)
                 }
             },
+            RES_BROKER if !acl::authorize(cfg, principal, host, ResourceType::Cluster, CLUSTER_RESOURCE_NAME, AclOperation::DescribeConfigs) => {
+                (E_CLUSTER_AUTHORIZATION_FAILED, Some("Cluster authorization failed for DescribeConfigs".into()), vec![])
+            }
             RES_BROKER => {
                 if r.name.is_empty() || r.name == st.my_id().to_string() {
                     (E_NONE, None, broker_configs(st))
@@ -759,7 +824,15 @@ async fn describe_configs(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> Code
 // AlterConfigs (33) / IncrementalAlterConfigs (44)
 // ---------------------------------------------------------------------------
 
-async fn alter_configs(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>, incremental: bool) -> CodecResult<Vec<u8>> {
+async fn alter_configs(
+    st: &Arc<AdminState>,
+    cfg: &BrokerConfig,
+    principal: &str,
+    host: &str,
+    v: i16,
+    rd: &mut Rd<'_>,
+    incremental: bool,
+) -> CodecResult<Vec<u8>> {
     struct Op {
         name: String,
         value: Option<String>,
@@ -794,6 +867,9 @@ async fn alter_configs(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>, incrementa
     let mut mutated = false;
     for r in resources {
         let (code, msg) = match r.ty {
+            RES_TOPIC if !acl::authorize(cfg, principal, host, ResourceType::Topic, &r.name, AclOperation::AlterConfigs) => {
+                (E_TOPIC_AUTHORIZATION_FAILED, Some("Topic authorization failed for AlterConfigs".to_string()))
+            }
             RES_TOPIC => {
                 let kv: Vec<(String, Option<String>)> = r.ops.iter().map(|o| (o.name.clone(), o.value.clone())).collect();
                 if !valid_topic_name(&r.name) {
@@ -860,7 +936,14 @@ async fn alter_configs(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>, incrementa
 // CreatePartitions (37)
 // ---------------------------------------------------------------------------
 
-async fn create_partitions(st: &Arc<AdminState>, _v: i16, rd: &mut Rd<'_>) -> CodecResult<Vec<u8>> {
+async fn create_partitions(
+    st: &Arc<AdminState>,
+    cfg: &BrokerConfig,
+    principal: &str,
+    host: &str,
+    _v: i16,
+    rd: &mut Rd<'_>,
+) -> CodecResult<Vec<u8>> {
     struct Req {
         name: String,
         count: i32,
@@ -897,6 +980,14 @@ async fn create_partitions(st: &Arc<AdminState>, _v: i16, rd: &mut Rd<'_>) -> Co
     let mut out = Vec::new();
     let mut mutated = false;
     for r in reqs {
+        if !acl::authorize(cfg, principal, host, ResourceType::Topic, &r.name, AclOperation::Alter) {
+            out.push((
+                r.name,
+                E_TOPIC_AUTHORIZATION_FAILED,
+                Some("Topic authorization failed for CreatePartitions".to_string()),
+            ));
+            continue;
+        }
         let (code, msg) = match snap.topics.get(&r.name) {
             None => (E_UNKNOWN_TOPIC_OR_PARTITION, Some("This server does not host this topic-partition.".to_string())),
             Some(ti) => {
@@ -955,7 +1046,14 @@ async fn create_partitions(st: &Arc<AdminState>, _v: i16, rd: &mut Rd<'_>) -> Co
 // ElectLeaders (43)
 // ---------------------------------------------------------------------------
 
-async fn elect_leaders(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecResult<Vec<u8>> {
+async fn elect_leaders(
+    st: &Arc<AdminState>,
+    cfg: &BrokerConfig,
+    principal: &str,
+    host: &str,
+    v: i16,
+    rd: &mut Rd<'_>,
+) -> CodecResult<Vec<u8>> {
     let election_type = if v >= 1 { rd.i8()? } else { 0 };
     let requested: Option<Vec<(String, Vec<i32>)>> = match rd.narr()? {
         None => None,
@@ -975,6 +1073,17 @@ async fn elect_leaders(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecRe
     };
     let _timeout = rd.i32()?;
     rd.tagged()?;
+
+    if !acl::authorize(cfg, principal, host, ResourceType::Cluster, CLUSTER_RESOURCE_NAME, AclOperation::Alter) {
+        let mut w = Wr::new(rd.flex);
+        w.i32(0);
+        if v >= 1 {
+            w.i16(E_CLUSTER_AUTHORIZATION_FAILED);
+        }
+        w.arr(0);
+        w.tagged();
+        return Ok(w.finish());
+    }
 
     st.ensure_fresh().await;
     let snap = st.topo.snapshot();
@@ -1042,10 +1151,28 @@ async fn elect_leaders(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecRe
 // DescribeCluster (60)
 // ---------------------------------------------------------------------------
 
-async fn describe_cluster(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecResult<Vec<u8>> {
+async fn describe_cluster(
+    st: &Arc<AdminState>,
+    cfg: &BrokerConfig,
+    principal: &str,
+    host: &str,
+    v: i16,
+    rd: &mut Rd<'_>,
+) -> CodecResult<Vec<u8>> {
     let _include_authz = rd.bool()?;
     let endpoint_type = if v >= 1 { rd.i8()? } else { 1 };
     rd.tagged()?;
+    if !acl::authorize(cfg, principal, host, ResourceType::Cluster, CLUSTER_RESOURCE_NAME, AclOperation::Describe) {
+        let mut w = Wr::new(rd.flex);
+        w.i32(0)
+            .i16(E_CLUSTER_AUTHORIZATION_FAILED)
+            .nstr(Some("Cluster authorization failed for DescribeCluster"));
+        if v >= 1 {
+            w.i8(endpoint_type);
+        }
+        w.str("aerostream-cluster").i32(-1).arr(0).i32(i32::MIN).tagged();
+        return Ok(w.finish());
+    }
     st.ensure_fresh().await;
     let snap = st.topo.snapshot();
     let mut brokers: Vec<(i32, String, i32, Option<String>)> = snap
@@ -1098,7 +1225,14 @@ async fn offset_for_timestamp(log: &Arc<tokio::sync::Mutex<crate::log::Partition
     None
 }
 
-async fn list_offsets(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecResult<Vec<u8>> {
+async fn list_offsets(
+    st: &Arc<AdminState>,
+    cfg: &BrokerConfig,
+    principal: &str,
+    host: &str,
+    v: i16,
+    rd: &mut Rd<'_>,
+) -> CodecResult<Vec<u8>> {
     let _replica_id = rd.i32()?;
     let isolation = if v >= 2 { rd.i8()? } else { 0 };
     let mut topics = Vec::new();
@@ -1132,12 +1266,15 @@ async fn list_offsets(st: &Arc<AdminState>, v: i16, rd: &mut Rd<'_>) -> CodecRes
     }
     w.arr(topics.len());
     for (name, parts) in &topics {
+        let topic_authz_ok = acl::authorize(cfg, principal, host, ResourceType::Topic, name, AclOperation::Describe);
         w.str(name).arr(parts.len());
         for (p, ts) in parts {
             let info = st.topo.partition(name, *p);
             let known = info.is_some() || local.contains(&(name.clone(), *p as u32));
             let (mut code, mut ts_out, mut off, mut epoch) = (E_NONE, -1i64, -1i64, -1i32);
-            if !known || *p < 0 {
+            if !topic_authz_ok {
+                code = E_TOPIC_AUTHORIZATION_FAILED;
+            } else if !known || *p < 0 {
                 code = E_UNKNOWN_TOPIC_OR_PARTITION;
             } else if let Some(i) = &info {
                 if i.leader != 0 && i.leader != st.my_id() && !i.replicas.contains(&st.my_id()) {

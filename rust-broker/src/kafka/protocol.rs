@@ -26,6 +26,9 @@ pub enum ApiKey {
     CreateTopics = 19,
     DeleteTopics = 20,
     InitProducerId = 22,
+    DescribeAcls = 29,
+    CreateAcls = 30,
+    DeleteAcls = 31,
     SaslAuthenticate = 36,
     Unknown(i16),
 }
@@ -55,6 +58,9 @@ impl From<i16> for ApiKey {
             19 => ApiKey::CreateTopics,
             20 => ApiKey::DeleteTopics,
             22 => ApiKey::InitProducerId,
+            29 => ApiKey::DescribeAcls,
+            30 => ApiKey::CreateAcls,
+            31 => ApiKey::DeleteAcls,
             36 => ApiKey::SaslAuthenticate,
             other => ApiKey::Unknown(other),
         }
@@ -86,6 +92,9 @@ impl From<ApiKey> for i16 {
             ApiKey::CreateTopics => 19,
             ApiKey::DeleteTopics => 20,
             ApiKey::InitProducerId => 22,
+            ApiKey::DescribeAcls => 29,
+            ApiKey::CreateAcls => 30,
+            ApiKey::DeleteAcls => 31,
             ApiKey::SaslAuthenticate => 36,
             ApiKey::Unknown(v) => v,
         }

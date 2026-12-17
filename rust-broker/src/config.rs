@@ -117,8 +117,25 @@ pub struct TlsConfig {
 #[serde(default)]
 pub struct AuthConfig {
     /// Shared bearer token required by the control plane (gRPC metadata) and
-    /// the data-plane AUTH handshake. `None` disables authentication.
+    /// the data-plane AUTH handshake. `None` disables token authentication.
     pub token: Option<String>,
+    /// Enforce SASL authentication on the Kafka wire-protocol listener.
+    /// Defaults to `false` so unauthenticated setups and tests continue working.
+    pub sasl_enabled: bool,
+    /// Enabled SASL mechanisms (defaults to `["PLAIN", "SCRAM-SHA-256"]`).
+    pub sasl_mechanisms: Vec<String>,
+    /// Configured SASL users (`username -> password`), e.g. from `[auth.users]` in TOML.
+    pub users: std::collections::HashMap<String, String>,
+    /// Enforce Kafka ACL authorization on the Kafka wire-protocol listener.
+    /// Defaults to `false` so unauthenticated setups and tests continue working.
+    pub acl_enabled: bool,
+    /// Super-users who bypass ACL checks (e.g. `["admin"]` or `["User:admin"]`).
+    pub super_users: Vec<String>,
+    /// Allow access when no ACL matches a resource (`allow.everyone.if.no.acl.found`).
+    /// Defaults to `false` (default-deny when ACLs are enabled).
+    pub allow_everyone_if_no_acl_found: bool,
+    /// Static ACL bindings configured in TOML (`[[auth.acls]]`).
+    pub acls: Vec<crate::kafka::acl::AclConfigEntry>,
 }
 
 impl Default for BrokerConfig {
@@ -187,7 +204,16 @@ impl Default for TlsConfig {
 
 impl Default for AuthConfig {
     fn default() -> Self {
-        Self { token: None }
+        Self {
+            token: None,
+            sasl_enabled: false,
+            sasl_mechanisms: vec!["PLAIN".to_string(), "SCRAM-SHA-256".to_string()],
+            users: std::collections::HashMap::new(),
+            acl_enabled: false,
+            super_users: Vec::new(),
+            allow_everyone_if_no_acl_found: false,
+            acls: Vec::new(),
+        }
     }
 }
 

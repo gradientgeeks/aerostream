@@ -189,6 +189,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => tracing::warn!("[AeroMQ Broker] Unknown compression_type '{}', using 'producer'", cfg.compression_type),
     }
     kafka::quota::manager().set_entries(cfg.quotas.clone());
+    kafka::sasl::user_store().load_from_config(&cfg);
+    kafka::acl::store().load_from_config(&cfg);
 
     let cfg = Arc::new(cfg);
 

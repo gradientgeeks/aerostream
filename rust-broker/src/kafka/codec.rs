@@ -283,6 +283,9 @@ pub fn first_flexible_version(api_key: i16) -> Option<i16> {
         16 => 3,  // ListGroups
         19 => 5,  // CreateTopics
         20 => 4,  // DeleteTopics
+        29 => 2,  // DescribeAcls
+        30 => 2,  // CreateAcls
+        31 => 2,  // DeleteAcls
         32 => 4,  // DescribeConfigs
         33 => 2,  // AlterConfigs
         37 => 2,  // CreatePartitions
