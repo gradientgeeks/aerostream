@@ -80,10 +80,15 @@ spec:
               set -eo pipefail
               ORDINAL="${HOSTNAME##*-}"
               BROKER_ID=$((ORDINAL + 1))
+              {{- if .Values.broker.advertisedHost }}
+              ADVERTISED_HOST="{{ .Values.broker.advertisedHost }}"
+              {{- else }}
+              ADVERTISED_HOST="${POD_IP}"
+              {{- end }}
               ARGS=(
                 --config /etc/aerostream/broker.toml
                 --id "${BROKER_ID}"
-                --host "${POD_IP}"
+                --host "${ADVERTISED_HOST}"
                 --data-port {{ .Values.broker.ports.data }}
                 --kafka-port {{ .Values.broker.ports.kafka }}
                 --controller "{{ if .Values.tls.enabled }}https{{ else }}http{{ end }}://{{ include "aerostream.controller.service" . }}:{{ .Values.controller.ports.grpc }}"
@@ -95,11 +100,18 @@ spec:
               RACK="$(cat /rack/rack 2>/dev/null || true)"
               [ -n "${RACK}" ] && ARGS+=(--rack "${RACK}")
               {{- end }}
-              echo "[aerostream] starting broker ${BROKER_ID} host=${POD_IP} rack=${RACK:-none}"
+              echo "[aerostream] starting broker ${BROKER_ID} host=${ADVERTISED_HOST} rack=${RACK:-none}"
               exec rust-broker "${ARGS[@]}"
           env:
             - name: POD_IP
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            {{- if .Values.auth.token }}
+            - name: AEROSTREAM_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "aerostream.configSecret" . }}
+                  key: auth-token
+            {{- end }}
             {{- with .Values.broker.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -110,6 +122,21 @@ spec:
           ports:
             - {name: data, containerPort: {{ .Values.broker.ports.data }}}
             - {name: kafka, containerPort: {{ .Values.broker.ports.kafka }}}
+          {{- if .Values.broker.drainOnShutdown }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/bash
+                  - -c
+                  - |
+                    ORDINAL="${HOSTNAME##*-}"
+                    BROKER_ID=$((ORDINAL + 1))
+                    AUTH_HDR=()
+                    [ -n "${AEROSTREAM_AUTH_TOKEN:-}" ] && AUTH_HDR=(-H "Authorization: Bearer ${AEROSTREAM_AUTH_TOKEN}")
+                    curl -sf -m 10 -X POST "${AUTH_HDR[@]}" "http://{{ include "aerostream.controller.service" . }}:{{ .Values.controller.ports.http }}/api/brokers/${BROKER_ID}/drain" || true
+                    sleep {{ .Values.broker.drainWaitSeconds | default 5 }}
+          {{- end }}
           startupProbe:
             tcpSocket: {port: kafka}
             periodSeconds: 2

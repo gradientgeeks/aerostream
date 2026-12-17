@@ -74,11 +74,13 @@ spec:
               # Retries against every controller because only the leader accepts /join.
               if [ -z "${BOOTSTRAP}" ]; then
                 (
+                  AUTH_HDR=()
+                  [ -n "${AEROSTREAM_AUTH_TOKEN:-}" ] && AUTH_HDR=(-H "Authorization: Bearer ${AEROSTREAM_AUTH_TOKEN}")
                   for _ in $(seq 1 120); do
                     sleep 2
                     for j in $(seq 0 $((REPLICAS - 1))); do
                       [ "${j}" = "${ORDINAL}" ] && continue
-                      if curl -sf -m 5 "http://{{ $fullname }}-controller-${j}.${DOMAIN}:{{ .Values.controller.ports.http }}/join?id=${NODE_ID}&addr=${RAFT_ADDR}" >/dev/null 2>&1; then
+                      if curl -sf -m 5 "${AUTH_HDR[@]}" "http://{{ $fullname }}-controller-${j}.${DOMAIN}:{{ .Values.controller.ports.http }}/join?id=${NODE_ID}&addr=${RAFT_ADDR}" >/dev/null 2>&1; then
                         echo "[aerostream] ${NODE_ID} joined the Raft cluster via controller ${j}"
                         exit 0
                       fi
@@ -103,6 +105,13 @@ spec:
               value: /data/dataplane.json
             - name: AEROSTREAM_STREAMS_DIR
               value: /data/streams
+            {{- if .Values.auth.token }}
+            - name: AEROSTREAM_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "aerostream.configSecret" . }}
+                  key: auth-token
+            {{- end }}
             {{- with .Values.controller.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -120,7 +129,9 @@ spec:
                   - |
                     ORDINAL="${HOSTNAME##*-}"
                     if [ "${ORDINAL}" != "0" ]; then
-                      curl -s -X POST "http://{{ $fullname }}-controller-0.{{ include "aerostream.controller.headless" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.controller.ports.http }}/leave?id=node$((ORDINAL + 1))" || true
+                      AUTH_HDR=()
+                      [ -n "${AEROSTREAM_AUTH_TOKEN:-}" ] && AUTH_HDR=(-H "Authorization: Bearer ${AEROSTREAM_AUTH_TOKEN}")
+                      curl -s -X POST "${AUTH_HDR[@]}" "http://{{ $fullname }}-controller-0.{{ include "aerostream.controller.headless" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.controller.ports.http }}/leave?id=node$((ORDINAL + 1))" || true
                       sleep 2
                     fi
           {{- end }}

@@ -34,6 +34,7 @@ data:
   broker.toml: |
     # AeroStream Rust Storage Broker Production Configuration
     data_port = 9091
+    kafka_port = 9092
     storage_dir = "/data"
 
     [storage]

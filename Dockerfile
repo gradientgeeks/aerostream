@@ -31,12 +31,15 @@ COPY rust-broker/build.rs ./rust-broker/
 COPY rust-broker/src/ ./rust-broker/src/
 RUN cd rust-broker && cargo build --release
 
-# --- Stage 4: Minimal Debian Runtime ---
-FROM debian:trixie-slim
+# --- Stage 4: Minimal Debian Runtime (aligned with rust:slim-bookworm builder) ---
+FROM debian:bookworm-slim
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl procps bash && \
     rm -rf /var/lib/apt/lists/* && \
-    mkdir -p /data /app/ui
+    groupadd --gid 10001 --system aerostream && \
+    useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin aerostream && \
+    mkdir -p /data /app/ui && \
+    chown -R aerostream:aerostream /data /app
 
 WORKDIR /app
 
@@ -45,7 +48,7 @@ COPY --from=controller-builder /bin/controller /usr/local/bin/controller
 COPY --from=broker-builder /app/rust-broker/target/release/rust-broker /usr/local/bin/rust-broker
 
 # Install Web UI static assets
-COPY --from=ui-builder /app/ui/dist/ui/browser/ /app/ui/
+COPY --from=ui-builder --chown=aerostream:aerostream /app/ui/dist/ui/browser/ /app/ui/
 
 # Install entrypoint supervisor script
 COPY entrypoint.sh /entrypoint.sh
@@ -59,5 +62,10 @@ RUN chmod +x /entrypoint.sh
 EXPOSE 9091 9092 8001 9001 7001
 
 VOLUME ["/data"]
+
+USER aerostream
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+    CMD curl -sf "http://127.0.0.1:${HTTP_PORT:-9001}/status" || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]

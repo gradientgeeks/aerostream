@@ -22,12 +22,18 @@ RUN cd client && \
 # Stage 2: Minimal Runtime
 FROM alpine:3.21
 
-RUN apk add --no-cache ca-certificates bash curl
+RUN apk add --no-cache ca-certificates bash curl && \
+    addgroup -g 10001 -S aerostream && \
+    adduser -u 10001 -S -G aerostream -H -s /sbin/nologin aerostream && \
+    mkdir -p /app && \
+    chown -R aerostream:aerostream /app
 
 WORKDIR /app
 
 COPY --from=builder /bin/client /usr/local/bin/client
 RUN ln -s /usr/local/bin/client /usr/local/bin/aerostream && ln -s /usr/local/bin/client /usr/local/bin/aeromq
+
+USER aerostream
 
 ENTRYPOINT ["client"]
 CMD ["--help"]

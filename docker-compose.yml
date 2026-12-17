@@ -38,6 +38,8 @@ services:
       retries: 5
       start_period: 3s
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
 
   controller-2:
     build:
@@ -76,6 +78,8 @@ services:
       retries: 5
       start_period: 5s
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
 
   controller-3:
     build:
@@ -114,6 +118,8 @@ services:
       retries: 5
       start_period: 5s
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
 
   # ---------------------------------------------------------------------------
   # Rust Storage Brokers (Zero-Copy Commit Log)
@@ -154,6 +160,8 @@ services:
       retries: 5
       start_period: 5s
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
 
   broker-2:
     build:
@@ -190,6 +198,8 @@ services:
       retries: 5
       start_period: 5s
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
 
 volumes:
   controller-1-data:
