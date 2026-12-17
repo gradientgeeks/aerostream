@@ -3,6 +3,7 @@ package connect
 import (
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -105,15 +106,31 @@ type ConfigValidationResult struct {
 }
 
 type ConnectorManager struct {
-	mu         sync.RWMutex
-	plugins    map[string]*ConnectorPlugin
-	connectors map[string]*Connector
+	mu           sync.RWMutex
+	workerID     string
+	recordSource RecordSource
+	pollInterval time.Duration
+	plugins      map[string]*ConnectorPlugin
+	connectors   map[string]*Connector
+	runners      map[string]map[int]*taskRunner
+	offsets      map[string]map[string]uint64
+}
+
+func defaultWorkerID() string {
+	if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
+		return host
+	}
+	return "aerostream-worker"
 }
 
 func NewManager() *ConnectorManager {
 	cm := &ConnectorManager{
-		plugins:    make(map[string]*ConnectorPlugin),
-		connectors: make(map[string]*Connector),
+		workerID:     defaultWorkerID(),
+		pollInterval: 100 * time.Millisecond,
+		plugins:      make(map[string]*ConnectorPlugin),
+		connectors:   make(map[string]*Connector),
+		runners:      make(map[string]map[int]*taskRunner),
+		offsets:      make(map[string]map[string]uint64),
 	}
 
 	// Seed built-in connector plugins
@@ -149,11 +166,81 @@ func NewManager() *ConnectorManager {
 	return cm
 }
 
-func (cm *ConnectorManager) SeedDefaultConnectors() *ConnectorManager {
-	now := time.Now().UTC()
-	defaultWorker := "aerostream-worker-1"
+// SetWorkerID configures the worker identifier assigned to connector tasks.
+func (cm *ConnectorManager) SetWorkerID(id string) *ConnectorManager {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	if strings.TrimSpace(id) != "" {
+		cm.workerID = strings.TrimSpace(id)
+	}
+	return cm
+}
 
-	// Seed default running connectors
+// WorkerID returns the configured worker identifier.
+func (cm *ConnectorManager) WorkerID() string {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return cm.workerID
+}
+
+// SetRecordSource attaches a RecordSource, enabling background task execution
+// for connectors managed by this ConnectorManager.
+func (cm *ConnectorManager) SetRecordSource(src RecordSource) *ConnectorManager {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	cm.recordSource = src
+	return cm
+}
+
+// SetPollInterval configures how frequently idle sink tasks poll RecordSource.
+func (cm *ConnectorManager) SetPollInterval(d time.Duration) *ConnectorManager {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	if d > 0 {
+		cm.pollInterval = d
+	}
+	return cm
+}
+
+// Close stops all running connector task goroutines and waits for them to exit.
+func (cm *ConnectorManager) Close() error {
+	cm.mu.Lock()
+	var all []*taskRunner
+	for name := range cm.runners {
+		all = append(all, cm.detachRunnersLocked(name)...)
+	}
+	cm.mu.Unlock()
+	stopRunners(all)
+	return nil
+}
+
+// StartConnector transitions a connector to RUNNING and starts its task workers.
+func (cm *ConnectorManager) StartConnector(name string) error {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	c, exists := cm.connectors[name]
+	if !exists {
+		return ErrConnectorNotFound
+	}
+	c.State = StateRunning
+	c.LastError = ""
+	for i := range c.Tasks {
+		c.Tasks[i].State = StateRunning
+		c.Tasks[i].Trace = ""
+	}
+	cm.startTasksLocked(c)
+	return nil
+}
+
+func (cm *ConnectorManager) SeedDefaultConnectors() *ConnectorManager {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	now := time.Now().UTC()
+	defaultWorker := cm.workerID
+
+	// Seed default connectors with honest zeroed counters (incremented only on real processed records).
 	cm.connectors["s3-cold-storage-sink"] = &Connector{
 		Name:   "s3-cold-storage-sink",
 		Type:   TypeSink,
@@ -179,8 +266,8 @@ func (cm *ConnectorManager) SeedDefaultConnectors() *ConnectorManager {
 			},
 		},
 		WorkerID:         defaultWorker,
-		RecordsProcessed: 142580,
-		BytesTransferred: 52428800,
+		RecordsProcessed: 0,
+		BytesTransferred: 0,
 		CreatedAt:        now.Add(-24 * time.Hour),
 	}
 
@@ -208,8 +295,8 @@ func (cm *ConnectorManager) SeedDefaultConnectors() *ConnectorManager {
 			},
 		},
 		WorkerID:         defaultWorker,
-		RecordsProcessed: 89400,
-		BytesTransferred: 18874368,
+		RecordsProcessed: 0,
+		BytesTransferred: 0,
 		CreatedAt:        now.Add(-12 * time.Hour),
 	}
 
@@ -272,7 +359,7 @@ func (cm *ConnectorManager) RegisterConnector(c *Connector) error {
 
 	workerID := c.WorkerID
 	if workerID == "" {
-		workerID = "aerostream-worker-1"
+		workerID = cm.workerID
 	}
 
 	topics := make([]string, 0)
@@ -323,7 +410,7 @@ func (cm *ConnectorManager) RegisterConnector(c *Connector) error {
 		}
 	}
 
-	cm.connectors[c.Name] = &Connector{
+	registered := &Connector{
 		Name:             c.Name,
 		Type:             targetType,
 		Class:            c.Class,
@@ -338,6 +425,11 @@ func (cm *ConnectorManager) RegisterConnector(c *Connector) error {
 		BytesTransferred: c.BytesTransferred,
 		LastError:        c.LastError,
 		CreatedAt:        createdAt,
+	}
+	cm.connectors[c.Name] = registered
+
+	if state == StateRunning {
+		cm.startTasksLocked(registered)
 	}
 
 	return nil
@@ -373,10 +465,9 @@ func (cm *ConnectorManager) GetConnector(name string) (*Connector, error) {
 
 func (cm *ConnectorManager) PauseConnector(name string) error {
 	cm.mu.Lock()
-	defer cm.mu.Unlock()
-
 	c, exists := cm.connectors[name]
 	if !exists {
+		cm.mu.Unlock()
 		return ErrConnectorNotFound
 	}
 
@@ -384,6 +475,10 @@ func (cm *ConnectorManager) PauseConnector(name string) error {
 	for i := range c.Tasks {
 		c.Tasks[i].State = StatePaused
 	}
+	runners := cm.detachRunnersLocked(name)
+	cm.mu.Unlock()
+
+	stopRunners(runners)
 	return nil
 }
 
@@ -397,18 +492,20 @@ func (cm *ConnectorManager) ResumeConnector(name string) error {
 	}
 
 	c.State = StateRunning
+	c.LastError = ""
 	for i := range c.Tasks {
 		c.Tasks[i].State = StateRunning
+		c.Tasks[i].Trace = ""
 	}
+	cm.startTasksLocked(c)
 	return nil
 }
 
 func (cm *ConnectorManager) StopConnector(name string) error {
 	cm.mu.Lock()
-	defer cm.mu.Unlock()
-
 	c, exists := cm.connectors[name]
 	if !exists {
+		cm.mu.Unlock()
 		return ErrConnectorNotFound
 	}
 
@@ -416,6 +513,10 @@ func (cm *ConnectorManager) StopConnector(name string) error {
 	for i := range c.Tasks {
 		c.Tasks[i].State = StateStopped
 	}
+	runners := cm.detachRunnersLocked(name)
+	cm.mu.Unlock()
+
+	stopRunners(runners)
 	return nil
 }
 
@@ -428,28 +529,36 @@ func (cm *ConnectorManager) RestartConnector(name string, includeTasks bool, onl
 		return ErrConnectorNotFound
 	}
 
+	shouldStart := false
 	if onlyFailed {
 		if c.State == StateFailed {
 			c.State = StateRunning
 			c.LastError = ""
+			shouldStart = true
 		}
 		if includeTasks {
 			for i := range c.Tasks {
 				if c.Tasks[i].State == StateFailed {
 					c.Tasks[i].State = StateRunning
 					c.Tasks[i].Trace = ""
+					shouldStart = true
 				}
 			}
 		}
 	} else {
 		c.State = StateRunning
 		c.LastError = ""
+		shouldStart = true
 		if includeTasks {
 			for i := range c.Tasks {
 				c.Tasks[i].State = StateRunning
 				c.Tasks[i].Trace = ""
 			}
 		}
+	}
+
+	if shouldStart && c.State == StateRunning {
+		cm.startTasksLocked(c)
 	}
 
 	return nil
@@ -476,21 +585,55 @@ func (cm *ConnectorManager) GetTaskStatus(name string, taskID int) (*TaskStatus,
 
 func (cm *ConnectorManager) RestartTask(name string, taskID int) error {
 	cm.mu.Lock()
-	defer cm.mu.Unlock()
-
 	c, exists := cm.connectors[name]
 	if !exists {
+		cm.mu.Unlock()
 		return ErrConnectorNotFound
 	}
 
+	foundIdx := -1
+	for i := range c.Tasks {
+		if c.Tasks[i].ID == taskID {
+			foundIdx = i
+			break
+		}
+	}
+	if foundIdx == -1 {
+		cm.mu.Unlock()
+		return ErrTaskNotFound
+	}
+
+	var oldRunner *taskRunner
+	if m, ok := cm.runners[name]; ok {
+		if r, exists := m[taskID]; exists {
+			oldRunner = r
+			delete(m, taskID)
+		}
+	}
+	cm.mu.Unlock()
+
+	if oldRunner != nil {
+		oldRunner.stop()
+	}
+
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	c, exists = cm.connectors[name]
+	if !exists {
+		return ErrConnectorNotFound
+	}
 	for i := range c.Tasks {
 		if c.Tasks[i].ID == taskID {
 			c.Tasks[i].State = StateRunning
 			c.Tasks[i].Trace = ""
+			if c.State == StateFailed {
+				c.State = StateRunning
+				c.LastError = ""
+			}
+			cm.spawnSingleTaskLocked(c, taskID)
 			return nil
 		}
 	}
-
 	return ErrTaskNotFound
 }
 
@@ -545,7 +688,7 @@ func (cm *ConnectorManager) UpdateConnectorConfig(name string, cfg map[string]st
 			}
 		}
 
-		workerID := "aerostream-worker-1"
+		workerID := cm.workerID
 		topics := make([]string, 0)
 		if topStr, ok := cfg["topics"]; ok && topStr != "" {
 			for _, part := range strings.Split(topStr, ",") {
@@ -596,6 +739,7 @@ func (cm *ConnectorManager) UpdateConnectorConfig(name string, cfg map[string]st
 			CreatedAt:  time.Now().UTC(),
 		}
 		cm.connectors[name] = created
+		cm.startTasksLocked(created)
 		return deepCopyConnector(created), nil
 	}
 
@@ -645,6 +789,9 @@ func (cm *ConnectorManager) UpdateConnectorConfig(name string, cfg map[string]st
 	}
 
 	c.Config = cfgCopy
+	if c.State == StateRunning {
+		cm.startTasksLocked(c)
+	}
 	return deepCopyConnector(c), nil
 }
 
@@ -754,8 +901,8 @@ func (cm *ConnectorManager) ValidatePluginConfig(pluginName string, config map[s
 	// 5. Plugin-specific properties
 	switch plugin.Class {
 	case "HttpWebhookSinkConnector":
-		addConfig("http.url", "STRING", true, nil, "HIGH", "Destination HTTP REST endpoint URL.", "Common", "HTTP URL", order, func(v *string) []string {
-			if v == nil || *v == "" {
+		addConfig("http.url", "STRING", true, nil, "HIGH", "Destination HTTP REST endpoint URL (also accepts webhook.url).", "Common", "HTTP URL", order, func(v *string) []string {
+			if (v == nil || *v == "") && strings.TrimSpace(config["webhook.url"]) == "" {
 				return []string{"Missing required configuration \"http.url\" which has no default value."}
 			}
 			return nil
@@ -852,13 +999,17 @@ func (cm *ConnectorManager) ValidatePluginConfig(pluginName string, config map[s
 
 func (cm *ConnectorManager) DeleteConnector(name string) error {
 	cm.mu.Lock()
-	defer cm.mu.Unlock()
-
 	if _, exists := cm.connectors[name]; !exists {
+		cm.mu.Unlock()
 		return ErrConnectorNotFound
 	}
 
+	runners := cm.detachRunnersLocked(name)
 	delete(cm.connectors, name)
+	delete(cm.offsets, name)
+	cm.mu.Unlock()
+
+	stopRunners(runners)
 	return nil
 }
 
