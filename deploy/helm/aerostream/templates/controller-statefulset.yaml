@@ -125,22 +125,17 @@ spec:
                     fi
           {{- end }}
           startupProbe:
-            httpGet: {path: /status, port: http}
+            httpGet: {path: /healthz, port: http}
             periodSeconds: 2
             failureThreshold: 60
           livenessProbe:
-            httpGet: {path: /status, port: http}
+            httpGet: {path: /healthz, port: http}
             periodSeconds: 10
             timeoutSeconds: 3
-          # Ready only once this node sees a Raft leader. Controller Raft state is held in memory, so a
-          # rolling update must never replace the next pod until this one has rejoined the quorum.
+          # Ready only once this node sees a Raft leader. A rolling update must never replace
+          # the next pod until this one has rejoined the quorum.
           readinessProbe:
-            exec:
-              command:
-                - /bin/bash
-                - -c
-                - |
-                  curl -sf -m 2 http://127.0.0.1:{{ .Values.controller.ports.http }}/status | grep -Eq '"leader": *"[^"]+"'
+            httpGet: {path: /readyz, port: http}
             periodSeconds: 5
             timeoutSeconds: 4
           {{- with .Values.controller.resources }}

@@ -54,6 +54,7 @@ impl DataServer {
         let auth_token = self.cfg.auth.token.clone();
 
         info!("[AeroMQ Broker] Data Plane TCP Server listening on {}", self.addr);
+        crate::metrics::global().set_ready(true);
 
         loop {
             let (stream, peer_addr) = listener.accept().await?;
@@ -77,11 +78,13 @@ impl DataServer {
             let token = auth_token.clone();
 
             tokio::spawn(async move {
+                let _conn_guard = crate::metrics::global().track_connection();
                 // Wrap the raw socket in a plaintext or TLS connection.
                 let conn = match acceptor {
                     Some(acc) => match acc.accept(stream).await {
                         Ok(tls) => Conn::Tls(tls),
                         Err(e) => {
+                            crate::metrics::global().record_error();
                             error!("[AeroMQ Broker] TLS handshake failed for {}: {:?}", peer_addr, e);
                             return;
                         }
@@ -90,6 +93,7 @@ impl DataServer {
                 };
 
                 if let Err(e) = handle_connection(conn, log_manager, token).await {
+                    crate::metrics::global().record_error();
                     error!("[AeroMQ Broker] Error handling connection from {}: {:?}", peer_addr, e);
                 }
             });
@@ -402,10 +406,12 @@ async fn handle_connection(
                     Some((file, position, bytes_to_read)) => {
                         // Header indicating success with data, then the data
                         stream.send_with_file(&encode_data_header(bytes_to_read), file, position, bytes_to_read).await?;
+                        crate::metrics::global().record_fetch(bytes_to_read as u64);
                     }
                     None => {
                         // Send header indicating no data (status = 1)
                         stream.write_all(&encode_empty_response()).await?;
+                        crate::metrics::global().record_fetch(0);
                     }
                 }
             }
@@ -435,9 +441,11 @@ async fn handle_connection(
                 match data_opt {
                     Some((file, position, bytes_to_read)) => {
                         stream.send_with_file(&encode_data_header(bytes_to_read), file, position, bytes_to_read).await?;
+                        crate::metrics::global().record_fetch(bytes_to_read as u64);
                     }
                     None => {
                         stream.write_all(&encode_empty_response()).await?;
+                        crate::metrics::global().record_fetch(0);
                     }
                 }
             }
@@ -489,9 +497,11 @@ async fn handle_connection(
                 match data_opt {
                     Some((file, position, bytes_to_read, entries)) => {
                         stream.send_with_file(&encode_multi_header(&entries), file, position, bytes_to_read).await?;
+                        crate::metrics::global().record_fetch(bytes_to_read as u64);
                     }
                     None => {
                         stream.write_all(&encode_empty_response()).await?;
+                        crate::metrics::global().record_fetch(0);
                     }
                 }
             }
@@ -592,10 +602,17 @@ async fn answer_produce(
     if pending.is_empty() {
         return Ok(());
     }
+    let req_count = pending.len() as u64;
+    let payload_bytes: u64 = pending.iter().map(|f| f.payload.len() as u64).sum();
     let res = process_produce(pending, log_manager, cached, out).await;
     pending.clear();
     let written = if out.is_empty() { Ok(()) } else { stream.write_all(out).await };
     out.clear();
+    if res.is_ok() && written.is_ok() {
+        crate::metrics::global().record_produce_batch(req_count, payload_bytes);
+    } else {
+        crate::metrics::global().record_error();
+    }
     res?;
     written
 }

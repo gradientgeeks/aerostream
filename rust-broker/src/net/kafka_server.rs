@@ -118,6 +118,7 @@ impl KafkaServer {
             let acceptor = acceptor.clone();
 
             tokio::spawn(async move {
+                let _conn_guard = crate::metrics::global().track_connection();
                 match acceptor {
                     Some(acc) => match accept_kafka_tls(acc, stream, peer_addr, &cfg).await {
                         Ok((tls_stream, principal)) => {
@@ -126,6 +127,7 @@ impl KafkaServer {
                             }
                         }
                         Err(e) => {
+                            crate::metrics::global().record_error();
                             error!("[AeroMQ Kafka] TLS handshake failed for {}: {:?}", peer_addr, e);
                         }
                     },
@@ -709,6 +711,15 @@ async fn handle_produce(
         topic_results.push((topic_name, part_results));
     }
 
+    // Record broker observability metrics for Produce.
+    crate::metrics::global().record_produce(produced_bytes);
+    let produce_errors: u64 = topic_results
+        .iter()
+        .flat_map(|(_, parts)| parts.iter())
+        .filter(|(_, err_code, _)| *err_code != 0)
+        .count() as u64;
+    crate::metrics::global().record_errors(produce_errors);
+
     // Producer byte-rate quota (KIP-13): record bytes and compute throttle.
     let mut throttle_ms = ctx.base_throttle_ms;
     if !quota::manager().is_empty() {
@@ -1043,6 +1054,20 @@ pub(crate) async fn handle_fetch_with_topo(
             let _ = tokio::time::timeout(deadline - now, futures_util::future::select_all(waits)).await;
         }
     };
+
+    // Record broker observability metrics for Fetch.
+    let served_bytes: u64 = topic_results
+        .iter()
+        .flat_map(|(_, parts)| parts.iter())
+        .map(|(_, _, _, _, _, recs, _)| recs.len() as u64)
+        .sum();
+    let fetch_errors: u64 = topic_results
+        .iter()
+        .flat_map(|(_, parts)| parts.iter())
+        .filter(|(_, err_code, _, _, _, _, _)| *err_code != 0)
+        .count() as u64;
+    crate::metrics::global().record_fetch(served_bytes);
+    crate::metrics::global().record_errors(fetch_errors);
 
     // Consumer byte-rate quota (KIP-13): record served bytes and compute throttle.
     let mut throttle_ms = ctx.base_throttle_ms;

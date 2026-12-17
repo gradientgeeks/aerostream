@@ -1155,6 +1155,11 @@ impl LogManager {
         &self.base_dir
     }
 
+    /// Number of currently loaded partitions in this broker.
+    pub async fn partition_count(&self) -> usize {
+        self.partitions.read().await.len()
+    }
+
     pub fn with_limits(
         mut self,
         max_segment_size: u64,

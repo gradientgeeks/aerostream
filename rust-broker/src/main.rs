@@ -12,6 +12,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod config;
 mod cpu;
 mod log;
+mod metrics;
 mod net;
 mod grpc;
 mod iceberg;
@@ -47,6 +48,10 @@ struct Args {
     /// TCP port for Kafka wire protocol compatibility
     #[arg(long)]
     kafka_port: Option<i32>,
+
+    /// HTTP port for Prometheus /metrics, /healthz, and /readyz (0 disables)
+    #[arg(long)]
+    metrics_port: Option<u16>,
 
     /// gRPC Endpoint of the Go Control Plane
     #[arg(long)]
@@ -86,9 +91,11 @@ struct Args {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Initialize premium logging format
+    // Initialize logging with RUST_LOG env filter (defaulting to info).
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
+        .with_env_filter(env_filter)
         .init();
 
     let args = Args::parse();
@@ -106,6 +113,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(kafka_port) = args.kafka_port {
         cfg.kafka_port = kafka_port;
+    }
+    if let Some(metrics_port) = args.metrics_port {
+        cfg.metrics_port = metrics_port;
     }
     if let Some(controller) = args.controller {
         cfg.controller = controller;
@@ -143,9 +153,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("[AeroMQ Broker] Initializing Storage Broker {}...", cfg.id);
     info!("[AeroMQ Broker] Commit Log Storage: {:?}", storage_dir);
     info!(
-        "[AeroMQ Broker] data_port={}, kafka_port={}, max_segment_size={} bytes, data-plane TLS={}, auth={}",
+        "[AeroMQ Broker] data_port={}, kafka_port={}, metrics_port={}, max_segment_size={} bytes, data-plane TLS={}, auth={}",
         cfg.data_port,
         cfg.kafka_port,
+        cfg.metrics_port,
         cfg.storage.max_segment_size,
         cfg.tls.enabled,
         cfg.auth.token.is_some()
@@ -231,6 +242,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let log_manager = Arc::new(log_manager_builder);
+
+        // Spawn lightweight HTTP observability server (/metrics, /healthz, /readyz) if enabled.
+        if cfg.metrics_port > 0 {
+            let metrics_bind_addr: SocketAddr = format!("{}:{}", cfg.host, cfg.metrics_port)
+                .parse()
+                .unwrap_or_else(|_| format!("0.0.0.0:{}", cfg.metrics_port).parse().unwrap());
+            let obs_log_manager = log_manager.clone();
+            tokio::spawn(async move {
+                match metrics::ObservabilityServer::bind(
+                    metrics_bind_addr,
+                    obs_log_manager,
+                    metrics::global().clone(),
+                    log::fd_pool::FdPool::global().clone(),
+                )
+                .await
+                {
+                    Ok(obs_server) => {
+                        if let Err(e) = obs_server.run().await {
+                            tracing::error!("[AeroMQ Broker] Observability server error: {:?}", e);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "[AeroMQ Broker] Failed to bind observability server on {}: {:?}",
+                            metrics_bind_addr,
+                            e
+                        );
+                    }
+                }
+            });
+        }
 
         // Note: the shard engine (`shard` module: thread-per-core actors that own their own PartitionLog instances) is not
         // started here. Neither wire server ever routed requests through it, so its threads only sat idle (pinned).

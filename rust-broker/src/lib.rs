@@ -1,6 +1,7 @@
 pub mod config;
 pub mod cpu;
 pub mod log;
+pub mod metrics;
 pub mod net;
 pub mod grpc;
 pub mod iceberg;
