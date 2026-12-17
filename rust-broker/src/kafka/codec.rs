@@ -283,13 +283,19 @@ pub fn first_flexible_version(api_key: i16) -> Option<i16> {
         16 => 3,  // ListGroups
         19 => 5,  // CreateTopics
         20 => 4,  // DeleteTopics
+        21 => 2,  // DeleteRecords
         32 => 4,  // DescribeConfigs
         33 => 2,  // AlterConfigs
         37 => 2,  // CreatePartitions
         42 => 2,  // DeleteGroups
         43 => 2,  // ElectLeaders
         44 => 1,  // IncrementalAlterConfigs
+        45 => 0,  // AlterPartitionReassignments
+        46 => 0,  // ListPartitionReassignments
+        47 => i16::MAX, // OffsetDelete (v0 is non-flexible)
         60 => 0,  // DescribeCluster
+        68 => 0,  // ConsumerGroupHeartbeat (KIP-848)
+        69 => 0,  // ConsumerGroupDescribe (KIP-848)
         _ => return None,
     })
 }

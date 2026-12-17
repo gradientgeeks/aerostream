@@ -25,8 +25,14 @@ pub enum ApiKey {
     ApiVersions = 18,
     CreateTopics = 19,
     DeleteTopics = 20,
+    DeleteRecords = 21,
     InitProducerId = 22,
     SaslAuthenticate = 36,
+    AlterPartitionReassignments = 45,
+    ListPartitionReassignments = 46,
+    OffsetDelete = 47,
+    ConsumerGroupHeartbeat = 68,
+    ConsumerGroupDescribe = 69,
     Unknown(i16),
 }
 
@@ -54,8 +60,14 @@ impl From<i16> for ApiKey {
             18 => ApiKey::ApiVersions,
             19 => ApiKey::CreateTopics,
             20 => ApiKey::DeleteTopics,
+            21 => ApiKey::DeleteRecords,
             22 => ApiKey::InitProducerId,
             36 => ApiKey::SaslAuthenticate,
+            45 => ApiKey::AlterPartitionReassignments,
+            46 => ApiKey::ListPartitionReassignments,
+            47 => ApiKey::OffsetDelete,
+            68 => ApiKey::ConsumerGroupHeartbeat,
+            69 => ApiKey::ConsumerGroupDescribe,
             other => ApiKey::Unknown(other),
         }
     }
@@ -85,8 +97,14 @@ impl From<ApiKey> for i16 {
             ApiKey::ApiVersions => 18,
             ApiKey::CreateTopics => 19,
             ApiKey::DeleteTopics => 20,
+            ApiKey::DeleteRecords => 21,
             ApiKey::InitProducerId => 22,
             ApiKey::SaslAuthenticate => 36,
+            ApiKey::AlterPartitionReassignments => 45,
+            ApiKey::ListPartitionReassignments => 46,
+            ApiKey::OffsetDelete => 47,
+            ApiKey::ConsumerGroupHeartbeat => 68,
+            ApiKey::ConsumerGroupDescribe => 69,
             ApiKey::Unknown(v) => v,
         }
     }

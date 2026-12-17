@@ -98,8 +98,9 @@ pub struct PartitionLog {
     pub offload_tx: Option<tokio::sync::mpsc::Sender<crate::storage::offloader::OffloadTask>>,
     pub tiered_provider: Option<Arc<dyn crate::storage::TieredStorageProvider>>,
 
-    // High-Watermark and replica tracking
+    // High-Watermark, log start offset (low watermark), and replica tracking
     pub high_watermark: u64,
+    pub log_start_offset: u64,
     pub replica_offsets: HashMap<u32, u64>,
     pub replica_ids: Vec<u32>,
 
@@ -252,6 +253,7 @@ impl PartitionLog {
         let active_idx_len = index_len;
 
         let partition_dir_for_txn = partition_dir.clone();
+        let initial_log_start = segments.first().map_or(0, |s| s.base_offset);
         let mut log = Self {
             topic: topic.to_string(),
             partition,
@@ -281,6 +283,7 @@ impl PartitionLog {
             offload_tx: None,
             tiered_provider: None,
             high_watermark: 0,
+            log_start_offset: initial_log_start,
             replica_offsets: HashMap::new(),
             replica_ids: Vec::new(),
             producer_tracker: ProducerStateTracker::new(),
@@ -305,6 +308,43 @@ impl PartitionLog {
     pub fn update_follower_offset(&mut self, replica_id: u32, offset: u64) {
         self.replica_offsets.insert(replica_id, offset);
         self.recompute_high_watermark();
+    }
+
+    /// Effective low watermark (log start offset) for this partition.
+    pub fn effective_log_start_offset(&self) -> u64 {
+        self.log_start_offset
+            .max(self.segments.first().map_or(0, |s| s.base_offset))
+    }
+
+    /// Kafka DeleteRecords (ApiKey 21): advance the partition's low watermark (`log_start_offset`)
+    /// up to `offset` (or `high_watermark` when `offset == -1`), reclaiming any closed segments
+    /// wholly below the new low watermark.
+    ///
+    /// Returns `Ok(new_low_watermark)` or `Err(1)` (`OFFSET_OUT_OF_RANGE`) if `offset < -1` or
+    /// `offset > high_watermark`.
+    pub fn delete_records_before(&mut self, offset: i64) -> Result<u64, i16> {
+        let hw = self.high_watermark;
+        let target = if offset == -1 {
+            hw
+        } else if offset < -1 || (offset as u64) > hw {
+            return Err(1); // OFFSET_OUT_OF_RANGE
+        } else {
+            offset as u64
+        };
+
+        let cur = self.effective_log_start_offset();
+        let new_lso = cur.max(target);
+        self.log_start_offset = new_lso;
+
+        // Evict closed segments whose entire offset range is strictly below `new_lso`.
+        while self.segments.len() > 1 && self.segments[1].base_offset <= new_lso {
+            let removed = self.segments.remove(0);
+            self.l1.remove(&removed.idx_path);
+            let _ = fs::remove_file(&removed.log_path);
+            let _ = fs::remove_file(&removed.idx_path);
+        }
+
+        Ok(new_lso)
     }
 
     pub fn recompute_high_watermark(&mut self) {
