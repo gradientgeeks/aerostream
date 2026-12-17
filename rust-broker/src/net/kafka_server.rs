@@ -345,6 +345,12 @@ async fn handle_kafka_frame_inner(
             let resp = handle_fetch(correlation_id, api_version, &mut cursor, log_manager, ctx, cfg, partition_cache).await?;
             Ok(Some(resp))
         }
+        23 => {
+            // OffsetsForLeaderEpoch (v0 - v4)
+            let rest = &frame[cursor.position() as usize..];
+            let resp = handle_offsets_for_leader_epoch(correlation_id, api_version, rest, log_manager, cfg).await?;
+            Ok(Some(resp))
+        }
         22 | 24 | 25 | 26 | 28 => {
             // Transactions: InitProducerId, AddPartitionsToTxn, AddOffsetsToTxn, EndTxn, TxnOffsetCommit
             let rest = &frame[cursor.position() as usize..];
@@ -391,6 +397,7 @@ fn handle_api_versions(
         (1, 0, 12), // Fetch: v0 - v12 (v11 = KIP-392 rack_id / preferred_read_replica, v12 = flexible / KIP-482)
         (3, 0, 5),  // Metadata: v0 - v5
         (18, 0, 3), // ApiVersions: v0 - v3
+        (23, 0, 4), // OffsetsForLeaderEpoch: v0 - v4
     ];
     // Transactions (22/24/25/26/28), share groups (76-79), and SASL (17/36).
     apis.extend_from_slice(&crate::txn::api::TXN_API_VERSIONS);
@@ -581,7 +588,7 @@ pub(crate) async fn handle_metadata_with_snapshot(
     Ok(buf.into())
 }
 
-/// Handler for Produce (API Key 0)
+/// Handler for Produce (API Key 0), using the process-wide topology cache.
 async fn handle_produce(
     correlation_id: i32,
     api_version: i16,
@@ -589,6 +596,20 @@ async fn handle_produce(
     log_manager: &Arc<LogManager>,
     ctx: &mut RequestCtx,
     cfg: &Arc<BrokerConfig>,
+    partition_cache: &mut PartitionCache,
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
+    let topo = crate::topology::TopologyCache::global();
+    handle_produce_with_topo(correlation_id, api_version, cursor, log_manager, ctx, cfg, &topo, partition_cache).await
+}
+
+pub(crate) async fn handle_produce_with_topo(
+    correlation_id: i32,
+    api_version: i16,
+    cursor: &mut io::Cursor<&[u8]>,
+    log_manager: &Arc<LogManager>,
+    ctx: &mut RequestCtx,
+    cfg: &Arc<BrokerConfig>,
+    topo: &crate::topology::TopologyCache,
     partition_cache: &mut PartitionCache,
 ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
     let mut produced_bytes: u64 = 0;
@@ -603,17 +624,33 @@ async fn handle_produce(
     }
 
     let acks = cursor.get_i16();
-    let _timeout_ms = cursor.get_i32();
+    let timeout_ms = cursor.get_i32();
+    let request_deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(timeout_ms.max(0) as u64);
+
+    let my_id = cfg.id as i32;
+    let snap = topo.snapshot();
 
     let topics_count = cursor.get_i32();
     let mut topic_results = Vec::new();
+    // Partitions needing acks=all (-1) high-watermark catch-up wait:
+    // (topic_idx, part_idx_in_topic, part_log, required_hw_offset)
+    let mut isr_waits: Vec<(usize, usize, Arc<tokio::sync::Mutex<crate::log::manager::PartitionLog>>, u64)> = Vec::new();
 
-    for _ in 0..topics_count {
+    for t_idx in 0..topics_count as usize {
         let topic_name = read_kafka_string(cursor)?.unwrap_or_default();
         let partitions_count = cursor.get_i32();
         let mut part_results = Vec::new();
 
-        for _ in 0..partitions_count {
+        let topic_min_isr = snap
+            .topics
+            .get(&topic_name)
+            .and_then(|t| t.configs.get("min.insync.replicas"))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(cfg.min_insync_replicas)
+            .max(1);
+
+        for p_idx in 0..partitions_count as usize {
             let partition_index = cursor.get_i32();
             let records_size = cursor.get_i32();
 
@@ -625,6 +662,59 @@ async fn handle_produce(
                 let raw_records_slice = &cursor.get_ref()[pos..pos + records_size as usize];
                 cursor.set_position((pos + records_size as usize) as u64);
                 produced_bytes += raw_records_slice.len() as u64;
+
+                // 1. Partition leadership check when topology metadata is present.
+                let topo_part = topo.partition(&topic_name, partition_index);
+                if let Some(ref info) = topo_part {
+                    if info.leader != 0 && info.leader != my_id {
+                        part_results.push((partition_index, 6, -1)); // NOT_LEADER_OR_FOLLOWER
+                        continue;
+                    }
+                }
+
+                // 2. Enforce min.insync.replicas when acks == -1 (all).
+                if acks == -1 {
+                    let active_isr = match topo_part {
+                        Some(ref info) => info.isr.len(),
+                        None => match resolve_partition(partition_cache, log_manager, &topic_name, partition_index).await {
+                            Ok(part_log) => {
+                                let guard = part_log.lock().await;
+                                if guard.replica_ids.is_empty() { 1 } else { guard.replica_ids.len() }
+                            }
+                            Err(_) => 0,
+                        },
+                    };
+                    if active_isr < topic_min_isr {
+                        part_results.push((partition_index, 19, -1)); // NOT_ENOUGH_REPLICAS
+                        continue;
+                    }
+                }
+
+                // 3. Validate codec & CRC32C for incoming Magic-2 Kafka RecordBatches.
+                if crate::txn::batch::is_magic2(raw_records_slice) {
+                    if let Some(batches) = crate::txn::batch::split_batches(raw_records_slice) {
+                        let mut bad_err: Option<i16> = None;
+                        for b in batches {
+                            if let Err(e) = crate::kafka::compression::batch_codec(b) {
+                                bad_err = Some(e.error_code());
+                                break;
+                            }
+                            if crate::txn::batch::verify_crc(b).is_err() {
+                                warn!("[AeroMQ Kafka] CRC32C mismatch on produce for {}-{}", topic_name, partition_index);
+                                bad_err = Some(2); // CORRUPT_MESSAGE
+                                break;
+                            }
+                        }
+                        if let Some(code) = bad_err {
+                            part_results.push((partition_index, code, -1));
+                            continue;
+                        }
+                    } else {
+                        warn!("[AeroMQ Kafka] Malformed/truncated Magic-2 batch on produce for {}-{}", topic_name, partition_index);
+                        part_results.push((partition_index, 2, -1)); // CORRUPT_MESSAGE
+                        continue;
+                    }
+                }
 
                 // Compression: validate codec/body, and re-encode when the topic forces a codec.
                 let ctype = crate::kafka::compression::registry().for_topic(&topic_name);
@@ -639,6 +729,7 @@ async fn handle_produce(
 
                 // Modern RecordBatch payloads (idempotent / transactional aware, one record per offset).
                 let mut handled = false;
+                let mut appended_part_log: Option<(Arc<tokio::sync::Mutex<crate::log::manager::PartitionLog>>, u64)> = None;
                 if crate::txn::batch::is_magic2(&records_data) {
                     match resolve_partition(partition_cache, log_manager, &topic_name, partition_index).await {
                         Ok(part_log) => {
@@ -654,6 +745,9 @@ async fn handle_produce(
                             ) {
                                 error_code = outcome.error;
                                 appended_offset = outcome.base_offset;
+                                if error_code == 0 && acks == -1 && guard.high_watermark < guard.next_offset {
+                                    appended_part_log = Some((part_log.clone(), guard.next_offset));
+                                }
                                 handled = true;
                             }
                         }
@@ -682,6 +776,9 @@ async fn handle_produce(
                                     Ok(off) => {
                                         appended_offset = off as i64;
                                         guard.update_producer_state(producer_id, base_sequence, records_count, appended_offset);
+                                        if acks == -1 && guard.high_watermark < guard.next_offset {
+                                            appended_part_log = Some((part_log.clone(), guard.next_offset));
+                                        }
                                     }
                                     Err(e) => {
                                         error!("[AeroMQ Kafka] Append error for {}-{}: {:?}", topic_name, partition_index, e);
@@ -701,12 +798,53 @@ async fn handle_produce(
                     }
                 }
                 }
+
+                if let Some((part_log, required_hw)) = appended_part_log {
+                    isr_waits.push((t_idx, p_idx, part_log, required_hw));
+                }
             }
 
             part_results.push((partition_index, error_code, appended_offset));
         }
 
         topic_results.push((topic_name, part_results));
+    }
+
+    // 4. For acks == -1, wait until high_watermark >= required_hw or request timeout expires.
+    for (t_idx, p_idx, part_log, required_hw) in isr_waits {
+        let hw_notify = {
+            let guard = part_log.lock().await;
+            if guard.high_watermark >= required_hw {
+                continue;
+            }
+            guard.hw_notify.clone()
+        };
+
+        let timed_out = loop {
+            let notified = hw_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let guard = part_log.lock().await;
+                if guard.high_watermark >= required_hw {
+                    break false;
+                }
+            }
+
+            if tokio::time::Instant::now() >= request_deadline {
+                break true;
+            }
+            if tokio::time::timeout_at(request_deadline, notified).await.is_err() {
+                // Re-check once after timeout in case HW advanced concurrently.
+                let guard = part_log.lock().await;
+                break guard.high_watermark < required_hw;
+            }
+        };
+
+        if timed_out {
+            topic_results[t_idx].1[p_idx].1 = 7; // REQUEST_TIMED_OUT
+        }
     }
 
     // Producer byte-rate quota (KIP-13): record bytes and compute throttle.
@@ -990,11 +1128,21 @@ pub(crate) async fn handle_fetch_with_topo(
                                 // A run of record batches is returned as is (their base offsets were patched on append);
                                 // anything else (legacy message sets, raw native-protocol payloads) is wrapped entry by entry,
                                 // so only the first entry is returned.
-                                record_set = if crate::txn::batch::split_batches(&raw).is_some() {
-                                    raw
+                                if crate::txn::batch::split_batches(&raw).is_some() {
+                                    if cfg.storage.verify_crc_on_read
+                                        && crate::txn::batch::verify_payload_crcs(&raw).is_err()
+                                    {
+                                        warn!(
+                                            "[AeroMQ Kafka] On-disk CRC32C mismatch reading {}-{} at offset {}",
+                                            topic_name, partition_index, fetch_offset
+                                        );
+                                        error_code = 2; // CORRUPT_MESSAGE
+                                    } else {
+                                        record_set = raw;
+                                    }
                                 } else {
-                                    ensure_kafka_record_set(fetch_offset, &raw[..first_len.min(len) as usize])
-                                };
+                                    record_set = ensure_kafka_record_set(fetch_offset, &raw[..first_len.min(len) as usize]);
+                                }
                             }
                         }
                     }
@@ -1142,6 +1290,108 @@ pub(crate) async fn handle_fetch_with_topo(
         }
     }
 
+    Ok(buf.into())
+}
+
+/// Handler for OffsetsForLeaderEpoch (API Key 23, v0 - v4), using the global topology cache.
+async fn handle_offsets_for_leader_epoch(
+    correlation_id: i32,
+    api_version: i16,
+    body: &[u8],
+    log_manager: &Arc<LogManager>,
+    cfg: &Arc<BrokerConfig>,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let topo = crate::topology::TopologyCache::global();
+    handle_offsets_for_leader_epoch_with_topo(correlation_id, api_version, body, log_manager, cfg, &topo).await
+}
+
+pub(crate) async fn handle_offsets_for_leader_epoch_with_topo(
+    correlation_id: i32,
+    api_version: i16,
+    body: &[u8],
+    log_manager: &Arc<LogManager>,
+    cfg: &Arc<BrokerConfig>,
+    topo: &crate::topology::TopologyCache,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let flex = api_version >= 4;
+    let mut rd = Rd::new(body, flex);
+    if flex {
+        rd.tagged().map_err(|e| format!("OffsetsForLeaderEpoch v4 header tag: {e}"))?;
+    }
+    if api_version >= 3 {
+        let _replica_id = rd.i32().map_err(|e| format!("OffsetsForLeaderEpoch replica_id: {e}"))?;
+    }
+    let topics_count = rd.arr().map_err(|e| format!("OffsetsForLeaderEpoch topics: {e}"))?;
+    let mut req_topics = Vec::with_capacity(topics_count);
+    for _ in 0..topics_count {
+        let topic = rd.str().map_err(|e| format!("OffsetsForLeaderEpoch topic: {e}"))?;
+        let parts_count = rd.arr().map_err(|e| format!("OffsetsForLeaderEpoch partitions: {e}"))?;
+        let mut req_parts = Vec::with_capacity(parts_count);
+        for _ in 0..parts_count {
+            let partition = rd.i32().map_err(|e| format!("OffsetsForLeaderEpoch partition: {e}"))?;
+            if api_version >= 2 {
+                let _current_leader_epoch = rd.i32().map_err(|e| format!("OffsetsForLeaderEpoch current_leader_epoch: {e}"))?;
+            }
+            let leader_epoch = rd.i32().map_err(|e| format!("OffsetsForLeaderEpoch leader_epoch: {e}"))?;
+            rd.tagged().map_err(|e| format!("OffsetsForLeaderEpoch part tagged: {e}"))?;
+            req_parts.push((partition, leader_epoch));
+        }
+        rd.tagged().map_err(|e| format!("OffsetsForLeaderEpoch topic tagged: {e}"))?;
+        req_topics.push((topic, req_parts));
+    }
+    rd.tagged().map_err(|e| format!("OffsetsForLeaderEpoch req tagged: {e}"))?;
+
+    let my_id = cfg.id as i32;
+    let mut resp_topics = Vec::with_capacity(req_topics.len());
+    for (topic, parts) in req_topics {
+        let mut resp_parts = Vec::with_capacity(parts.len());
+        for (partition, _requested_epoch) in parts {
+            let not_hosted = topo
+                .partition(&topic, partition)
+                .map_or(false, |info| info.leader != 0 && info.leader != my_id && !info.replicas.contains(&my_id));
+            if not_hosted {
+                resp_parts.push((6i16, partition, -1i32, -1i64)); // NOT_LEADER_OR_FOLLOWER
+                continue;
+            }
+            match log_manager.get_partition(&topic, partition as u32).await {
+                Ok(part_log) => {
+                    let guard = part_log.lock().await;
+                    resp_parts.push((0i16, partition, guard.leader_epoch, guard.next_offset as i64));
+                }
+                Err(_) => {
+                    resp_parts.push((3i16, partition, -1i32, -1i64)); // UNKNOWN_TOPIC_OR_PARTITION
+                }
+            }
+        }
+        resp_topics.push((topic, resp_parts));
+    }
+
+    let mut buf = BytesMut::new();
+    buf.put_i32(correlation_id);
+    if flex {
+        buf.put_u8(0); // ResponseHeader v1 tagged fields
+    }
+    let mut w = Wr::new(flex);
+    if api_version >= 1 {
+        w.i32(0); // ThrottleTimeMs
+    }
+    w.arr(resp_topics.len());
+    for (topic, parts) in resp_topics {
+        w.str(&topic);
+        w.arr(parts.len());
+        for (error_code, partition, leader_epoch, end_offset) in parts {
+            w.i16(error_code);
+            w.i32(partition);
+            if api_version >= 1 {
+                w.i32(leader_epoch);
+            }
+            w.i64(end_offset);
+            w.tagged();
+        }
+        w.tagged();
+    }
+    w.tagged();
+    buf.put_slice(&w.finish());
     Ok(buf.into())
 }
 
@@ -1300,7 +1550,7 @@ mod tests {
         let num_keys = cursor.get_i32();
         assert_eq!(
             num_keys as usize,
-            4 + crate::kafka::admin::ADMIN_APIS.len()
+            5 + crate::kafka::admin::ADMIN_APIS.len()
                 + crate::txn::api::TXN_API_VERSIONS.len()
                 + crate::share::api::SHARE_API_VERSIONS.len()
                 + crate::kafka::sasl::SASL_API_VERSIONS.len()
@@ -1950,7 +2200,7 @@ mod topology_tests {
         let n = r.arr().unwrap();
         assert_eq!(
             n,
-            4 + ADMIN_APIS.len()
+            5 + ADMIN_APIS.len()
                 + crate::txn::api::TXN_API_VERSIONS.len()
                 + crate::share::api::SHARE_API_VERSIONS.len()
                 + crate::kafka::sasl::SASL_API_VERSIONS.len()
@@ -2225,5 +2475,270 @@ mod topology_tests {
         c.advance(4 + 4);
         assert_eq!(c.get_i16(), 0);
         assert_eq!(c.get_i64(), 1);
+    }
+
+    fn build_produce_v3_body(acks: i16, timeout_ms: i32, topic: &str, partition: i32, records: &[u8]) -> Vec<u8> {
+        let mut b = BytesMut::new();
+        put_kafka_string(&mut b, None); // transactional_id = null (v3+)
+        b.put_i16(acks);
+        b.put_i32(timeout_ms);
+        b.put_i32(1); // topics count
+        put_kafka_string(&mut b, Some(topic));
+        b.put_i32(1); // partitions count
+        b.put_i32(partition);
+        b.put_i32(records.len() as i32);
+        b.put_slice(records);
+        b.to_vec()
+    }
+
+    fn parse_produce_v3_resp(resp: &[u8]) -> (i16, i64) {
+        let mut c = io::Cursor::new(resp);
+        let _corr = c.get_i32();
+        let _topics = c.get_i32();
+        let _topic = read_kafka_string(&mut c).unwrap();
+        let _parts = c.get_i32();
+        let _part_idx = c.get_i32();
+        let err = c.get_i16();
+        let base_off = c.get_i64();
+        (err, base_off)
+    }
+
+    #[tokio::test]
+    async fn produce_rejects_non_leader_with_not_leader_or_follower() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_mgr = Arc::new(LogManager::new(dir.path(), 2));
+        let topo = TopologyCache::default();
+        topo.update(cluster_snapshot()); // broker 1 is leader of ("rt", 0); broker 2 is follower
+
+        let batch = crate::kafka::handlers::encode_idempotent_records_batch(
+            0, -1, -1, -1, &[crate::kafka::handlers::KafkaRecord::new(None, Some(b"hello".to_vec()))],
+        );
+        let body = build_produce_v3_body(1, 1000, "rt", 0, &batch);
+        let cfg = cfg_for(2);
+        let mut cur = io::Cursor::new(body.as_slice());
+        let resp = handle_produce_with_topo(10, 3, &mut cur, &log_mgr, &mut RequestCtx::default(), &cfg, &topo, &mut PartitionCache::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_produce_v3_resp(&resp), (6, -1)); // NOT_LEADER_OR_FOLLOWER
+    }
+
+    #[tokio::test]
+    async fn produce_acks_all_enforces_min_insync_replicas() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_mgr = Arc::new(LogManager::new(dir.path(), 1));
+        let topo = TopologyCache::default();
+        let mut snap = cluster_snapshot();
+        // Only 1 broker in ISR, but topic requires min.insync.replicas = 2
+        snap.topics.get_mut("rt").unwrap().partitions.get_mut(&0).unwrap().isr = vec![1];
+        snap.topics.get_mut("rt").unwrap().configs.insert("min.insync.replicas".into(), "2".into());
+        topo.update(snap);
+
+        let batch = crate::kafka::handlers::encode_idempotent_records_batch(
+            0, -1, -1, -1, &[crate::kafka::handlers::KafkaRecord::new(None, Some(b"hello".to_vec()))],
+        );
+        let body = build_produce_v3_body(-1, 1000, "rt", 0, &batch);
+        let cfg = cfg_for(1);
+        let mut cur = io::Cursor::new(body.as_slice());
+        let resp = handle_produce_with_topo(11, 3, &mut cur, &log_mgr, &mut RequestCtx::default(), &cfg, &topo, &mut PartitionCache::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_produce_v3_resp(&resp), (19, -1)); // NOT_ENOUGH_REPLICAS
+    }
+
+    #[tokio::test]
+    async fn produce_acks_all_waits_for_isr_catchup_and_times_out_if_stalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_mgr = Arc::new(LogManager::new(dir.path(), 1));
+        {
+            let p = log_mgr.get_partition("rt", 0).await.unwrap();
+            p.lock().await.replica_ids = vec![1, 2];
+        }
+        let topo = TopologyCache::default();
+        topo.update(cluster_snapshot()); // broker 1 is leader, ISR = [1, 2]
+
+        let batch = crate::kafka::handlers::encode_idempotent_records_batch(
+            0, -1, -1, -1, &[crate::kafka::handlers::KafkaRecord::new(None, Some(b"hello".to_vec()))],
+        );
+
+        // 1. Follower 2 catches up asynchronously -> acks=-1 succeeds!
+        let lm_bg = log_mgr.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let p = lm_bg.get_partition("rt", 0).await.unwrap();
+            p.lock().await.update_follower_offset(2, 1);
+        });
+
+        let body = build_produce_v3_body(-1, 2000, "rt", 0, &batch);
+        let cfg = cfg_for(1);
+        let mut cur = io::Cursor::new(body.as_slice());
+        let resp = handle_produce_with_topo(12, 3, &mut cur, &log_mgr, &mut RequestCtx::default(), &cfg, &topo, &mut PartitionCache::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_produce_v3_resp(&resp), (0, 0));
+
+        // 2. Follower 2 does NOT catch up for offset 2 -> acks=-1 returns REQUEST_TIMED_OUT (7)
+        let body2 = build_produce_v3_body(-1, 60, "rt", 0, &batch);
+        let mut cur2 = io::Cursor::new(body2.as_slice());
+        let resp2 = handle_produce_with_topo(13, 3, &mut cur2, &log_mgr, &mut RequestCtx::default(), &cfg, &topo, &mut PartitionCache::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_produce_v3_resp(&resp2).0, 7); // REQUEST_TIMED_OUT
+    }
+
+    #[tokio::test]
+    async fn produce_rejects_corrupt_magic2_crc32c() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_mgr = Arc::new(LogManager::new(dir.path(), 1));
+        let topo = TopologyCache::default();
+
+        let mut batch = crate::kafka::handlers::encode_idempotent_records_batch(
+            0, -1, -1, -1, &[crate::kafka::handlers::KafkaRecord::new(None, Some(b"integrity".to_vec()))],
+        );
+        // Flip a bit in the payload so CRC32C mismatches
+        let last = batch.len() - 1;
+        batch[last] ^= 0x01;
+
+        let body = build_produce_v3_body(1, 1000, "crc-t", 0, &batch);
+        let cfg = cfg_for(1);
+        let mut cur = io::Cursor::new(body.as_slice());
+        let resp = handle_produce_with_topo(14, 3, &mut cur, &log_mgr, &mut RequestCtx::default(), &cfg, &topo, &mut PartitionCache::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_produce_v3_resp(&resp), (2, -1)); // CORRUPT_MESSAGE
+    }
+
+    #[tokio::test]
+    async fn fetch_optional_crc_verification_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_mgr = Arc::new(LogManager::new(dir.path(), 1));
+        let batch = crate::kafka::handlers::encode_idempotent_records_batch(
+            0, -1, -1, -1, &[crate::kafka::handlers::KafkaRecord::new(None, Some(b"read-crc".to_vec()))],
+        );
+        let log_path = {
+            let p = log_mgr.get_partition("rcrc", 0).await.unwrap();
+            let mut g = p.lock().await;
+            g.append(&batch).unwrap();
+            g.segments[0].log_path.clone()
+        };
+
+        // Corrupt on-disk byte after write
+        let mut raw = std::fs::read(&log_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        std::fs::write(&log_path, &raw).unwrap();
+
+        let topo = TopologyCache::default();
+        let req = fetch_v11("", -1, "rcrc", 0, 0);
+
+        // With verify_crc_on_read = true -> CORRUPT_MESSAGE (2)
+        let mut cfg_strict = BrokerConfig::default();
+        cfg_strict.id = 1;
+        cfg_strict.storage.verify_crc_on_read = true;
+        let cfg_strict = Arc::new(cfg_strict);
+        let mut cur = io::Cursor::new(req.as_slice());
+        let resp = handle_fetch_with_topo(55, 11, &mut cur, &log_mgr, &mut RequestCtx::default(), &cfg_strict, &topo, &mut PartitionCache::new())
+            .await
+            .unwrap();
+        assert_eq!(parse_fetch_v11(&resp).0, 2); // CORRUPT_MESSAGE
+
+        // With verify_crc_on_read = false (default) -> no error
+        let cfg_default = cfg_for(1);
+        let mut cur2 = io::Cursor::new(req.as_slice());
+        let resp2 = handle_fetch_with_topo(55, 11, &mut cur2, &log_mgr, &mut RequestCtx::default(), &cfg_default, &topo, &mut PartitionCache::new())
+            .await
+            .unwrap();
+        assert_eq!(parse_fetch_v11(&resp2).0, 0);
+    }
+
+    #[tokio::test]
+    async fn offsets_for_leader_epoch_v0_v3_v4_and_api_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_mgr = Arc::new(LogManager::new(dir.path(), 1));
+        {
+            let p = log_mgr.get_partition("epoch-t", 0).await.unwrap();
+            let mut g = p.lock().await;
+            g.leader_epoch = 3;
+            g.append(b"m0").unwrap();
+            g.append(b"m1").unwrap();
+            g.append(b"m2").unwrap();
+        }
+        let cfg = cfg_for(1);
+        let topo = TopologyCache::default();
+
+        // 1. Verify ApiVersions advertises ApiKey 23 (v0..=4)
+        let av = handle_api_versions(1, 0).unwrap();
+        let mut c = io::Cursor::new(av.as_slice());
+        assert_eq!(c.get_i32(), 1);
+        assert_eq!(c.get_i16(), 0);
+        let n = c.get_i32();
+        let mut found_23 = None;
+        for _ in 0..n {
+            let k = c.get_i16();
+            let min_v = c.get_i16();
+            let max_v = c.get_i16();
+            if k == 23 {
+                found_23 = Some((min_v, max_v));
+            }
+        }
+        assert_eq!(found_23, Some((0, 4)));
+
+        // 2. v0 request (non-flexible, no replica_id, no current_leader_epoch)
+        let mut w0 = Wr::new(false);
+        w0.arr(1).str("epoch-t").arr(1).i32(0).i32(3);
+        let r0 = handle_offsets_for_leader_epoch_with_topo(20, 0, &w0.finish(), &log_mgr, &cfg, &topo).await.unwrap();
+        let mut rd0 = Rd::new(&r0, false);
+        assert_eq!(rd0.i32().unwrap(), 20); // corr
+        assert_eq!(rd0.arr().unwrap(), 1);
+        assert_eq!(rd0.str().unwrap(), "epoch-t");
+        assert_eq!(rd0.arr().unwrap(), 1);
+        assert_eq!(rd0.i16().unwrap(), 0); // error_code
+        assert_eq!(rd0.i32().unwrap(), 0); // partition
+        assert_eq!(rd0.i64().unwrap(), 3); // end_offset
+
+        // 3. v3 request (non-flexible, has replica_id & current_leader_epoch)
+        let mut w3 = Wr::new(false);
+        w3.i32(-1).arr(1).str("epoch-t").arr(1).i32(0).i32(3).i32(3);
+        let r3 = handle_offsets_for_leader_epoch_with_topo(21, 3, &w3.finish(), &log_mgr, &cfg, &topo).await.unwrap();
+        let mut rd3 = Rd::new(&r3, false);
+        assert_eq!(rd3.i32().unwrap(), 21); // corr
+        assert_eq!(rd3.i32().unwrap(), 0);  // throttle_time_ms
+        assert_eq!(rd3.arr().unwrap(), 1);
+        assert_eq!(rd3.str().unwrap(), "epoch-t");
+        assert_eq!(rd3.arr().unwrap(), 1);
+        assert_eq!(rd3.i16().unwrap(), 0); // error_code
+        assert_eq!(rd3.i32().unwrap(), 0); // partition
+        assert_eq!(rd3.i32().unwrap(), 3); // leader_epoch
+        assert_eq!(rd3.i64().unwrap(), 3); // end_offset
+
+        // 4. v4 request (flexible KIP-482)
+        let mut w4 = Wr::new(true);
+        w4.tagged() // request header v2 tagged fields
+            .i32(-1)
+            .arr(1)
+            .str("epoch-t")
+            .arr(1)
+            .i32(0)
+            .i32(3)
+            .i32(3)
+            .tagged()
+            .tagged()
+            .tagged();
+        let r4 = handle_offsets_for_leader_epoch_with_topo(22, 4, &w4.finish(), &log_mgr, &cfg, &topo).await.unwrap();
+        let mut rd4 = Rd::new(&r4, true);
+        assert_eq!(rd4.i32().unwrap(), 22); // corr
+        rd4.tagged().unwrap(); // response header v1 tagged fields
+        assert_eq!(rd4.i32().unwrap(), 0); // throttle
+        assert_eq!(rd4.arr().unwrap(), 1);
+        assert_eq!(rd4.str().unwrap(), "epoch-t");
+        assert_eq!(rd4.arr().unwrap(), 1);
+        assert_eq!(rd4.i16().unwrap(), 0);
+        assert_eq!(rd4.i32().unwrap(), 0);
+        assert_eq!(rd4.i32().unwrap(), 3);
+        assert_eq!(rd4.i64().unwrap(), 3);
     }
 }
