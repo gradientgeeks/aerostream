@@ -15,6 +15,9 @@ spec:
     - name: data
       port: 9091
       targetPort: 9091
+    - name: kafka
+      port: 9092
+      targetPort: 9092
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -37,11 +40,22 @@ spec:
         app.kubernetes.io/name: aerostream
         app.kubernetes.io/component: broker
     spec:
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: broker
           image: aerostream-broker:latest
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command: ["/bin/sh", "-c"]
           args:
             - |
@@ -54,14 +68,18 @@ spec:
               echo "[AeroStream Broker Pod ${HOSTNAME}] Connecting to Controller: ${CONTROLLER_ENDPOINT}..."
 
               exec rust-broker \
+                --config /etc/aerostream/broker.toml \
                 --id "${BROKER_ID}" \
                 --host "${BROKER_HOST}" \
                 --data-port 9091 \
+                --kafka-port 9092 \
                 --controller "${CONTROLLER_ENDPOINT}" \
                 --storage-dir "/data"
           ports:
             - name: data
               containerPort: 9091
+            - name: kafka
+              containerPort: 9092
           livenessProbe:
             tcpSocket:
               port: 9091
@@ -86,6 +104,7 @@ spec:
               mountPath: /data
             - name: config
               mountPath: /etc/aerostream
+              readOnly: true
       volumes:
         - name: config
           configMap:
@@ -101,3 +120,18 @@ spec:
         resources:
           requests:
             storage: 50Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: broker-pdb
+  namespace: aerostream
+  labels:
+    app.kubernetes.io/name: aerostream
+    app.kubernetes.io/component: broker
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aerostream
+      app.kubernetes.io/component: broker

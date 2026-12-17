@@ -19,22 +19,31 @@ COPY rust-broker/src/ ./rust-broker/src/
 # Compile optimized release binary
 RUN cd rust-broker && cargo build --release
 
-# Stage 2: Minimal Debian Runtime (glibc for sendfile zero-copy & sched_setaffinity)
-FROM debian:trixie-slim
+# Stage 2: Minimal Debian Runtime (aligned with rust:slim-bookworm builder; glibc for sendfile zero-copy & sched_setaffinity)
+FROM debian:bookworm-slim
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl procps && \
     rm -rf /var/lib/apt/lists/* && \
-    mkdir -p /data
+    groupadd --gid 10001 --system aerostream && \
+    useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin aerostream && \
+    mkdir -p /data /app && \
+    chown -R aerostream:aerostream /data /app
 
 WORKDIR /app
 
 COPY --from=builder /app/rust-broker/target/release/rust-broker /usr/local/bin/rust-broker
 
-# 9091: TCP Data Plane
-EXPOSE 9091
+# 9091: Native TCP Data Plane
+# 9092: Kafka Wire Protocol TCP Listener
+EXPOSE 9091 9092
 
 VOLUME ["/data"]
 
+USER aerostream
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/9091' || exit 1
+
 ENTRYPOINT ["rust-broker"]
-CMD ["--id", "1", "--host", "0.0.0.0", "--data-port", "9091", "--controller", "http://controller1:8001", "--storage-dir", "/data"]
+CMD ["--id", "1", "--host", "0.0.0.0", "--data-port", "9091", "--kafka-port", "9092", "--controller", "http://controller1:8001", "--storage-dir", "/data"]

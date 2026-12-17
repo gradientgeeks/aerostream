@@ -43,11 +43,22 @@ spec:
         app.kubernetes.io/name: aerostream
         app.kubernetes.io/component: controller
     spec:
-      terminationGracePeriodSeconds: 15
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: controller
           image: aerostream-controller:latest
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command: ["/bin/sh", "-c"]
           args:
             - |
@@ -62,6 +73,7 @@ spec:
               if [ "${ORDINAL}" = "0" ]; then
                 echo "[AeroStream Controller Pod ${HOSTNAME}] Node 0 bootstrapping initial cluster..."
                 exec controller \
+                  -config /etc/aerostream/controller.toml \
                   -id "${NODE_ID}" \
                   -raft-addr "${RAFT_ADDR}" \
                   -grpc-addr "0.0.0.0:8001" \
@@ -71,6 +83,7 @@ spec:
               else
                 echo "[AeroStream Controller Pod ${HOSTNAME}] Node ${ORDINAL} joining Raft cluster via http://${BOOTSTRAP_HOST}:9001..."
                 exec controller \
+                  -config /etc/aerostream/controller.toml \
                   -id "${NODE_ID}" \
                   -raft-addr "${RAFT_ADDR}" \
                   -grpc-addr "0.0.0.0:8001" \
@@ -78,21 +91,6 @@ spec:
                   -data-dir "/data" \
                   -join "http://${BOOTSTRAP_HOST}:9001"
               fi
-          lifecycle:
-            preStop:
-              exec:
-                command:
-                  - "/bin/sh"
-                  - "-c"
-                  - |
-                    ORDINAL="${HOSTNAME##*-}"
-                    NODE_ID="node$((ORDINAL + 1))"
-                    BOOTSTRAP_HOST="controller-0.controller-headless.aerostream.svc.cluster.local"
-                    if [ "${ORDINAL}" != "0" ]; then
-                      echo "Gracefully leaving Raft cluster before pod termination..."
-                      curl -s -X POST "http://${BOOTSTRAP_HOST}:9001/leave?id=${NODE_ID}" || true
-                      sleep 2
-                    fi
           ports:
             - name: raft
               containerPort: 7001
@@ -126,6 +124,7 @@ spec:
               mountPath: /data
             - name: config
               mountPath: /etc/aerostream
+              readOnly: true
       volumes:
         - name: config
           configMap:
@@ -141,3 +140,18 @@ spec:
         resources:
           requests:
             storage: 10Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: controller-pdb
+  namespace: aerostream
+  labels:
+    app.kubernetes.io/name: aerostream
+    app.kubernetes.io/component: controller
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aerostream
+      app.kubernetes.io/component: controller

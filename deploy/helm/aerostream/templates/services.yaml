@@ -77,8 +77,21 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.broker.service.type }}
+  {{- if and (eq .Values.broker.service.type "LoadBalancer") .Values.broker.service.loadBalancerIP }}
+  loadBalancerIP: {{ .Values.broker.service.loadBalancerIP }}
+  {{- end }}
   selector:
     {{- include "aerostream.selectorLabels" (dict "ctx" . "component" "broker") | nindent 4 }}
   ports:
-    - {name: kafka, port: {{ .Values.broker.ports.kafka }}, targetPort: kafka}
-    - {name: data, port: {{ .Values.broker.ports.data }}, targetPort: data}
+    - name: kafka
+      port: {{ .Values.broker.ports.kafka }}
+      targetPort: kafka
+      {{- if and .Values.broker.service.nodePortKafka (ne .Values.broker.service.type "ClusterIP") }}
+      nodePort: {{ .Values.broker.service.nodePortKafka }}
+      {{- end }}
+    - name: data
+      port: {{ .Values.broker.ports.data }}
+      targetPort: data
+      {{- if and .Values.broker.service.nodePortData (ne .Values.broker.service.type "ClusterIP") }}
+      nodePort: {{ .Values.broker.service.nodePortData }}
+      {{- end }}

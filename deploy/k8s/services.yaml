@@ -39,6 +39,9 @@ spec:
     - name: data
       port: 9091
       targetPort: 9091
+    - name: kafka
+      port: 9092
+      targetPort: 9092
 ---
 # ---------------------------------------------------------------------------
 # External Access Services (LoadBalancer / NodePort for UI and External Clients)
@@ -84,3 +87,7 @@ spec:
       port: 9091
       targetPort: 9091
       nodePort: 30991
+    - name: kafka
+      port: 9092
+      targetPort: 9092
+      nodePort: 30992

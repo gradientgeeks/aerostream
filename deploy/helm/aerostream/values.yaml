@@ -51,11 +51,33 @@ tls:
   # when unset (reusing the same cert as both server and client identity).
   clientExistingSecret: ""
 
-podSecurityContext: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
 containerSecurityContext:
   allowPrivilegeEscalation: false
   capabilities:
     drop: ["ALL"]
+
+# Optional Kubernetes NetworkPolicies restricting pod-to-pod ingress.
+networkPolicy:
+  enabled: false
+  # Additional ingress `from` peer rules allowed to reach controller HTTP/gRPC and broker Kafka/data ports.
+  # Example:
+  #   ingressFrom:
+  #     - namespaceSelector:
+  #         matchLabels:
+  #           kubernetes.io/metadata.name: app-namespace
+  ingressFrom: []
+  # When true, allow Kafka/data-plane ingress from any source (useful for external LoadBalancer/NodePort clients).
+  # Set to false and configure `ingressFrom` for strict namespace/pod allowlisting.
+  allowExternalClients: true
+  # When true, allow controller HTTP API/console ingress from any source (e.g. Ingress controller).
+  allowExternalHttp: true
 
 # ---------------------------------------------------------------------------
 # Controllers (Raft quorum, REST API, gRPC control plane, web console)
@@ -142,8 +164,15 @@ broker:
     data: 9091     # native zero-copy (sendfile) data plane
     kafka: 9092    # Kafka wire protocol
 
-  # Brokers advertise their POD IP to clients (there is no separate advertised.listeners),
-  # so Kafka clients must run inside the cluster / pod network. IPv4 only.
+  # Optional advertised host for external Kafka / native clients.
+  # When empty, brokers advertise their Pod IP (in-cluster / pod-network clients only).
+  # Supports shell expansion of ${ORDINAL}, ${BROKER_ID}, and ${HOSTNAME} at container start,
+  # e.g. "broker-${ORDINAL}.kafka.example.com" or a static LoadBalancer hostname.
+  advertisedHost: ""
+
+  # Drain partitions off a broker via POST /api/brokers/{id}/drain in a preStop hook before shutdown.
+  drainOnShutdown: true
+  drainWaitSeconds: 5
 
   # Rack / availability zone (broker.rack) for rack-aware replica placement and
   # fetch-from-closest-replica (KIP-392).
@@ -229,6 +258,9 @@ broker:
   service:
     type: ClusterIP
     annotations: {}
+    # loadBalancerIP: ""        # type LoadBalancer only
+    # nodePortKafka: 30992      # type NodePort / LoadBalancer only
+    # nodePortData: 30991       # type NodePort / LoadBalancer only
 
   podAntiAffinityPreset: soft
   affinity: {}
