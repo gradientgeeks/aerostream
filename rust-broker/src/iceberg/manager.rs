@@ -143,9 +143,17 @@ impl IcebergManager {
     pub async fn commit_topic(&self, topic: &str) -> Result<Option<i64>, String> {
         let tc = self.topics.lock().await.get(topic).cloned().ok_or("topic not iceberg-enabled")?;
         let cols = build_columns(&tc)?;
+        let compression = super::parquet::ParquetCompression::parse(&self.cfg.compression)?;
         let mut tables = self.tables.lock().await;
         if !tables.contains_key(topic) {
-            let t = IcebergTable::open(self.wh.clone(), &self.cfg.namespace, topic, cols.clone()).await?;
+            let t = IcebergTable::open_with_compression(
+                self.wh.clone(),
+                &self.cfg.namespace,
+                topic,
+                cols.clone(),
+                compression,
+            )
+            .await?;
             tables.insert(topic.to_string(), t);
         }
         let table = tables.get_mut(topic).unwrap();
@@ -208,7 +216,11 @@ impl IcebergManager {
         if rows.is_empty() {
             return Ok(None);
         }
-        table.commit(rows, new_offsets).await.map(Some)
+        let snap_id = table.commit(rows, new_offsets).await?;
+        if self.cfg.max_snapshots.is_some() || self.cfg.max_snapshot_age_ms.is_some() {
+            let _ = table.expire_snapshots(self.cfg.max_snapshots, self.cfg.max_snapshot_age_ms).await;
+        }
+        Ok(Some(snap_id))
     }
 
     pub async fn commit_all(&self) {

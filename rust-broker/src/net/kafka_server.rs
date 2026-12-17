@@ -345,8 +345,9 @@ async fn handle_kafka_frame_inner(
             let resp = handle_fetch(correlation_id, api_version, &mut cursor, log_manager, ctx, cfg, partition_cache).await?;
             Ok(Some(resp))
         }
-        22 | 24 | 25 | 26 | 28 => {
-            // Transactions: InitProducerId, AddPartitionsToTxn, AddOffsetsToTxn, EndTxn, TxnOffsetCommit
+        22 | 24 | 25 | 26 | 27 | 28 | 65 | 66 => {
+            // Transactions: InitProducerId, AddPartitionsToTxn, AddOffsetsToTxn, EndTxn,
+            // WriteTxnMarkers, TxnOffsetCommit, DescribeTransactions, ListTransactions
             let rest = &frame[cursor.position() as usize..];
             Ok(Some(crate::txn::api::handle_frame(api_key, api_version, correlation_id, rest, log_manager, cfg).await))
         }

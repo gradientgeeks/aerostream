@@ -652,6 +652,7 @@ async fn process_produce(
                         }
                         crate::log::producer_state::SequenceCheckResult::ValidNext => {
                             let offset = log_guard.append(&frame.payload)?;
+                            let _ = log_guard.persist_producer_state();
                             out.extend_from_slice(&encode_produce_ack(offset));
                         }
                     }

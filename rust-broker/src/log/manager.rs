@@ -283,7 +283,7 @@ impl PartitionLog {
             high_watermark: 0,
             replica_offsets: HashMap::new(),
             replica_ids: Vec::new(),
-            producer_tracker: ProducerStateTracker::new(),
+            producer_tracker: ProducerStateTracker::load_snapshot(&partition_dir_for_txn),
             producer_states: HashMap::new(),
             txn_index: crate::txn::PartitionTxnIndex::open(&partition_dir_for_txn),
         };
@@ -326,6 +326,11 @@ impl PartitionLog {
         self.high_watermark = min_offset;
     }
 
+    /// Atomically persists the partition's idempotent producer state snapshot to disk.
+    pub fn persist_producer_state(&self) -> io::Result<()> {
+        self.producer_tracker.save_snapshot(&self.partition_dir)
+    }
+
     /// Checks and updates producer sequence using `ProducerStateTracker`.
     pub fn check_and_update_producer(
         &mut self,
@@ -335,13 +340,17 @@ impl PartitionLog {
         record_count: i32,
     ) -> SequenceCheckResult {
         let next_off = self.next_offset;
-        self.producer_tracker.check_and_update_sequence(
+        let res = self.producer_tracker.check_and_update_sequence(
             producer_id,
             epoch,
             base_sequence,
             record_count,
             next_off,
-        )
+        );
+        if res.is_valid_next() {
+            let _ = self.persist_producer_state();
+        }
+        res
     }
 
     /// Validates idempotent producer sequence: Ok(None) to append, Ok(Some(last_offset))
@@ -394,6 +403,7 @@ impl PartitionLog {
                 last_sequence: last_seq,
                 last_offset: offset,
             });
+            let _ = self.persist_producer_state();
         }
     }
 
@@ -1676,5 +1686,30 @@ mod tests {
         let (_, _, _, entries) = log.read_range_entries(3, 10, 30).unwrap().unwrap();
         assert_eq!(entries, vec![(3, 13), (4, 14)]);
         assert!(log.read_range_entries(10, 10, 1 << 20).unwrap().is_none());
+    }
+
+    #[test]
+    fn partition_log_persists_and_reloads_producer_state_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut log = PartitionLog::new(dir.path(), "pid-restart", 0, 1, 1 << 20, None, None).unwrap();
+            assert!(log.check_and_update_producer(555, 1, 0, 2).is_valid_next());
+            log.append(b"m0").unwrap();
+            log.append(b"m1").unwrap();
+            assert!(log.check_and_update_producer(555, 1, 2, 1).is_valid_next());
+            log.append(b"m2").unwrap();
+        }
+        // Reopen PartitionLog (simulating broker restart)
+        let mut reopened = PartitionLog::new(dir.path(), "pid-restart", 0, 1, 1 << 20, None, None).unwrap();
+        let st = reopened.producer_tracker.get_producer_state(555).expect("producer state must survive restart");
+        assert_eq!(st.epoch, 1);
+        assert_eq!(st.last_sequence, 2);
+        // Retrying seq 2 returns Duplicate with cached offset 2
+        assert_eq!(
+            reopened.check_and_update_producer(555, 1, 2, 1),
+            SequenceCheckResult::Duplicate { last_offset: 2 }
+        );
+        // Next sequence 3 succeeds
+        assert!(reopened.check_and_update_producer(555, 1, 3, 1).is_valid_next());
     }
 }

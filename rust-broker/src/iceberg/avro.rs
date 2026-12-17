@@ -60,7 +60,9 @@ pub const MANIFEST_ENTRY_SCHEMA: &str = r#"{"type":"record","name":"manifest_ent
 {"name":"file_size_in_bytes","type":"long","field-id":104},
 {"name":"column_sizes","type":["null",{"type":"array","items":{"type":"record","name":"k117_v118","fields":[{"name":"key","type":"int","field-id":117},{"name":"value","type":"long","field-id":118}]},"logicalType":"map"}],"default":null,"field-id":108},
 {"name":"value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k119_v120","fields":[{"name":"key","type":"int","field-id":119},{"name":"value","type":"long","field-id":120}]},"logicalType":"map"}],"default":null,"field-id":109},
-{"name":"null_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k121_v122","fields":[{"name":"key","type":"int","field-id":121},{"name":"value","type":"long","field-id":122}]},"logicalType":"map"}],"default":null,"field-id":110}
+{"name":"null_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k121_v122","fields":[{"name":"key","type":"int","field-id":121},{"name":"value","type":"long","field-id":122}]},"logicalType":"map"}],"default":null,"field-id":110},
+{"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k126_v127","fields":[{"name":"key","type":"int","field-id":126},{"name":"value","type":"bytes","field-id":127}]},"logicalType":"map"}],"default":null,"field-id":125},
+{"name":"upper_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k129_v130","fields":[{"name":"key","type":"int","field-id":129},{"name":"value","type":"bytes","field-id":130}]},"logicalType":"map"}],"default":null,"field-id":128}
 ]},"field-id":2}
 ]}"#;
 
@@ -105,6 +107,21 @@ fn write_map(buf: &mut Vec<u8>, m: &[(i32, i64)]) {
     write_long(buf, 0);
 }
 
+fn write_bytes_map(buf: &mut Vec<u8>, m: &[(i32, Vec<u8>)]) {
+    if m.is_empty() {
+        write_long(buf, 0); // union index: null
+        return;
+    }
+    write_long(buf, 1); // union index: array
+    write_long(buf, m.len() as i64);
+    for (k, v) in m {
+        write_long(buf, *k as i64);
+        write_long(buf, v.len() as i64);
+        buf.extend_from_slice(v);
+    }
+    write_long(buf, 0);
+}
+
 fn opt_long(buf: &mut Vec<u8>, v: i64) {
     write_long(buf, 1);
     write_long(buf, v);
@@ -126,6 +143,8 @@ pub fn encode_entry(f: &DataFile, snapshot_id: i64, seq: i64) -> Vec<u8> {
     write_map(&mut b, &f.stats.column_sizes);
     write_map(&mut b, &f.stats.value_counts);
     write_map(&mut b, &f.stats.null_counts);
+    write_bytes_map(&mut b, &f.stats.lower_bounds);
+    write_bytes_map(&mut b, &f.stats.upper_bounds);
     b
 }
 

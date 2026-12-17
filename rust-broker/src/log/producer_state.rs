@@ -1,4 +1,11 @@
 use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+
+const SNAPSHOT_MAGIC: &[u8; 4] = b"APST";
+const SNAPSHOT_VERSION: u16 = 1;
+const SNAPSHOT_FILE: &str = "producer_state.snapshot";
 
 /// State for a specific producer ID and epoch on a partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +83,121 @@ impl ProducerStateTracker {
 
     pub fn get_producer_state(&self, producer_id: i64) -> Option<&ProducerEpochState> {
         self.producers.get(&producer_id)
+    }
+
+    /// Atomically persists the tracker state to `<partition_dir>/producer_state.snapshot`
+    /// with a CRC32C checksum so idempotent producer epochs/sequences survive broker restarts.
+    pub fn save_snapshot(&self, partition_dir: &Path) -> io::Result<()> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(self.producers.len() as u32).to_be_bytes());
+        for (&pid, st) in &self.producers {
+            payload.extend_from_slice(&pid.to_be_bytes());
+            payload.extend_from_slice(&st.epoch.to_be_bytes());
+            payload.extend_from_slice(&st.last_sequence.to_be_bytes());
+            payload.extend_from_slice(&st.last_offset.to_be_bytes());
+            payload.extend_from_slice(&st.last_timestamp.to_be_bytes());
+        }
+        payload.extend_from_slice(&(self.sequence_offsets.len() as u32).to_be_bytes());
+        for (&(pid, seq), &off) in &self.sequence_offsets {
+            payload.extend_from_slice(&pid.to_be_bytes());
+            payload.extend_from_slice(&seq.to_be_bytes());
+            payload.extend_from_slice(&off.to_be_bytes());
+        }
+
+        let crc = crc32c::crc32c(&payload);
+        let mut out = Vec::with_capacity(10 + payload.len());
+        out.extend_from_slice(SNAPSHOT_MAGIC);
+        out.extend_from_slice(&SNAPSHOT_VERSION.to_be_bytes());
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&payload);
+
+        fs::create_dir_all(partition_dir)?;
+        let tmp_path = partition_dir.join(format!("{}.tmp", SNAPSHOT_FILE));
+        let final_path = partition_dir.join(SNAPSHOT_FILE);
+        {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(&out)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    }
+
+    /// Loads `<partition_dir>/producer_state.snapshot` on startup. Returns an empty tracker
+    /// if no snapshot exists or if the file is corrupt.
+    pub fn load_snapshot(partition_dir: &Path) -> Self {
+        let path = partition_dir.join(SNAPSHOT_FILE);
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => return Self::new(),
+        };
+        match Self::decode_snapshot(&bytes) {
+            Some(tracker) => tracker,
+            None => {
+                tracing::warn!(
+                    "[AeroMQ Broker] Corrupt producer_state snapshot at {:?}; starting fresh",
+                    path
+                );
+                Self::new()
+            }
+        }
+    }
+
+    fn decode_snapshot(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 10 || &bytes[0..4] != SNAPSHOT_MAGIC {
+            return None;
+        }
+        let ver = u16::from_be_bytes(bytes[4..6].try_into().ok()?);
+        if ver != SNAPSHOT_VERSION {
+            return None;
+        }
+        let stored_crc = u32::from_be_bytes(bytes[6..10].try_into().ok()?);
+        let payload = &bytes[10..];
+        if crc32c::crc32c(payload) != stored_crc {
+            return None;
+        }
+        let mut pos = 0usize;
+        let read_slice = |p: &mut usize, n: usize| -> Option<&[u8]> {
+            if *p + n > payload.len() {
+                return None;
+            }
+            let s = &payload[*p..*p + n];
+            *p += n;
+            Some(s)
+        };
+        let num_producers = u32::from_be_bytes(read_slice(&mut pos, 4)?.try_into().ok()?) as usize;
+        let mut producers = HashMap::with_capacity(num_producers);
+        for _ in 0..num_producers {
+            let pid = i64::from_be_bytes(read_slice(&mut pos, 8)?.try_into().ok()?);
+            let epoch = i16::from_be_bytes(read_slice(&mut pos, 2)?.try_into().ok()?);
+            let last_sequence = i32::from_be_bytes(read_slice(&mut pos, 4)?.try_into().ok()?);
+            let last_offset = u64::from_be_bytes(read_slice(&mut pos, 8)?.try_into().ok()?);
+            let last_timestamp = i64::from_be_bytes(read_slice(&mut pos, 8)?.try_into().ok()?);
+            producers.insert(
+                pid,
+                ProducerEpochState {
+                    epoch,
+                    last_sequence,
+                    last_offset,
+                    last_timestamp,
+                },
+            );
+        }
+        let num_seq = u32::from_be_bytes(read_slice(&mut pos, 4)?.try_into().ok()?) as usize;
+        let mut sequence_offsets = HashMap::with_capacity(num_seq);
+        for _ in 0..num_seq {
+            let pid = i64::from_be_bytes(read_slice(&mut pos, 8)?.try_into().ok()?);
+            let seq = i32::from_be_bytes(read_slice(&mut pos, 4)?.try_into().ok()?);
+            let off = u64::from_be_bytes(read_slice(&mut pos, 8)?.try_into().ok()?);
+            sequence_offsets.insert((pid, seq), off);
+        }
+        if pos != payload.len() {
+            return None;
+        }
+        Some(Self {
+            producers,
+            sequence_offsets,
+        })
     }
 
     /// Validates sequence number against tracker state:
@@ -261,5 +383,39 @@ mod tests {
         let res = tracker.check_and_update_sequence(pid, epoch, 3, 1, 0);
         assert_eq!(res, SequenceCheckResult::OutOfOrder { error_code: 45 });
         assert!(tracker.get_producer_state(pid).is_none());
+    }
+
+    #[test]
+    fn test_snapshot_persistence_and_restart_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tracker = ProducerStateTracker::new();
+        assert_eq!(tracker.check_and_update_sequence(101, 2, 0, 3, 10), SequenceCheckResult::ValidNext);
+        assert_eq!(tracker.check_and_update_sequence(101, 2, 3, 2, 13), SequenceCheckResult::ValidNext);
+        assert_eq!(tracker.check_and_update_sequence(202, 0, 0, 1, 15), SequenceCheckResult::ValidNext);
+
+        tracker.save_snapshot(dir.path()).unwrap();
+
+        // Reload into a brand-new tracker (simulating broker restart)
+        let mut reloaded = ProducerStateTracker::load_snapshot(dir.path());
+        assert_eq!(reloaded.get_producer_state(101).unwrap().epoch, 2);
+        assert_eq!(reloaded.get_producer_state(101).unwrap().last_sequence, 4);
+        assert_eq!(reloaded.get_producer_state(101).unwrap().last_offset, 13);
+        assert_eq!(reloaded.get_producer_state(202).unwrap().last_sequence, 0);
+
+        // Duplicate retry after restart returns cached offset instead of appending
+        assert_eq!(
+            reloaded.check_and_update_sequence(101, 2, 3, 2, 99),
+            SequenceCheckResult::Duplicate { last_offset: 13 }
+        );
+        // Next expected sequence succeeds
+        assert_eq!(
+            reloaded.check_and_update_sequence(101, 2, 5, 1, 20),
+            SequenceCheckResult::ValidNext
+        );
+
+        // Corrupt snapshot file falls back safely to empty tracker
+        fs::write(dir.path().join(SNAPSHOT_FILE), b"APST\x00\x01corruptdata").unwrap();
+        let corrupt = ProducerStateTracker::load_snapshot(dir.path());
+        assert!(corrupt.producers.is_empty());
     }
 }

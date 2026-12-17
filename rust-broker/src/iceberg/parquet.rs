@@ -1,6 +1,43 @@
 //! Hand-written minimal Parquet writer: one row group, PLAIN encoding,
-//! UNCOMPRESSED, all columns OPTIONAL, Iceberg field-ids in the schema.
+//! configurable compression (UNCOMPRESSED / SNAPPY / ZSTD), all columns OPTIONAL,
+//! Iceberg field-ids in the schema, and per-column min/max statistics.
 //! Metadata is serialized with the Thrift compact protocol.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParquetCompression {
+    #[default]
+    Uncompressed,
+    Snappy,
+    Zstd,
+}
+
+impl ParquetCompression {
+    /// Parquet Thrift `CompressionCodec` enum id.
+    pub fn parquet_codec_id(self) -> i32 {
+        match self {
+            ParquetCompression::Uncompressed => 0,
+            ParquetCompression::Snappy => 1,
+            ParquetCompression::Zstd => 6,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ParquetCompression::Uncompressed => "uncompressed",
+            ParquetCompression::Snappy => "snappy",
+            ParquetCompression::Zstd => "zstd",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "uncompressed" | "none" => Ok(ParquetCompression::Uncompressed),
+            "snappy" => Ok(ParquetCompression::Snappy),
+            "zstd" => Ok(ParquetCompression::Zstd),
+            other => Err(format!("unsupported parquet compression {:?}", other)),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColType {
@@ -60,6 +97,10 @@ pub struct FileStats {
     pub column_sizes: Vec<(i32, i64)>,
     pub value_counts: Vec<(i32, i64)>,
     pub null_counts: Vec<(i32, i64)>,
+    /// Per-column lower bounds encoded per Iceberg v2 single-value binary spec: (field id, bytes).
+    pub lower_bounds: Vec<(i32, Vec<u8>)>,
+    /// Per-column upper bounds encoded per Iceberg v2 single-value binary spec: (field id, bytes).
+    pub upper_bounds: Vec<(i32, Vec<u8>)>,
 }
 
 // ---------------- Thrift compact writer ----------------
@@ -214,23 +255,111 @@ fn encode_values(col: &Column, rows: &[Vec<Val>], idx: usize) -> (Vec<bool>, Vec
     (present, data)
 }
 
+/// Computes Iceberg v2 single-value serialized `(lower_bound, upper_bound)` for column `idx`.
+/// Returns `None` if all values in the column are null (or NaN for doubles).
+fn compute_bounds(col: &Column, rows: &[Vec<Val>], idx: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    match col.ty {
+        ColType::Boolean => {
+            let mut min_v: Option<bool> = None;
+            let mut max_v: Option<bool> = None;
+            for r in rows {
+                if let Val::Bool(b) = r[idx] {
+                    min_v = Some(min_v.map_or(b, |m| m.min(b)));
+                    max_v = Some(max_v.map_or(b, |m| m.max(b)));
+                }
+            }
+            Some((vec![min_v? as u8], vec![max_v? as u8]))
+        }
+        ColType::Int => {
+            let mut min_v: Option<i32> = None;
+            let mut max_v: Option<i32> = None;
+            for r in rows {
+                if let Val::Int(v) = r[idx] {
+                    min_v = Some(min_v.map_or(v, |m| m.min(v)));
+                    max_v = Some(max_v.map_or(v, |m| m.max(v)));
+                }
+            }
+            Some((min_v?.to_le_bytes().to_vec(), max_v?.to_le_bytes().to_vec()))
+        }
+        ColType::Long | ColType::TimestampTz => {
+            let mut min_v: Option<i64> = None;
+            let mut max_v: Option<i64> = None;
+            for r in rows {
+                if let Val::Long(v) = r[idx] {
+                    min_v = Some(min_v.map_or(v, |m| m.min(v)));
+                    max_v = Some(max_v.map_or(v, |m| m.max(v)));
+                }
+            }
+            Some((min_v?.to_le_bytes().to_vec(), max_v?.to_le_bytes().to_vec()))
+        }
+        ColType::Double => {
+            let mut min_v: Option<f64> = None;
+            let mut max_v: Option<f64> = None;
+            for r in rows {
+                if let Val::Double(v) = r[idx] {
+                    if v.is_nan() {
+                        continue;
+                    }
+                    min_v = Some(min_v.map_or(v, |m| if v < m { v } else { m }));
+                    max_v = Some(max_v.map_or(v, |m| if v > m { v } else { m }));
+                }
+            }
+            Some((min_v?.to_le_bytes().to_vec(), max_v?.to_le_bytes().to_vec()))
+        }
+        ColType::Binary | ColType::String => {
+            let mut min_v: Option<&[u8]> = None;
+            let mut max_v: Option<&[u8]> = None;
+            for r in rows {
+                if let Val::Bytes(ref b) = r[idx] {
+                    min_v = Some(min_v.map_or(b.as_slice(), |m| m.min(b.as_slice())));
+                    max_v = Some(max_v.map_or(b.as_slice(), |m| m.max(b.as_slice())));
+                }
+            }
+            Some((min_v?.to_vec(), max_v?.to_vec()))
+        }
+    }
+}
+
+fn compress_page(data: &[u8], compression: ParquetCompression) -> Vec<u8> {
+    match compression {
+        ParquetCompression::Uncompressed => data.to_vec(),
+        ParquetCompression::Snappy => snap::raw::Encoder::new()
+            .compress_vec(data)
+            .expect("snappy compression failed"),
+        ParquetCompression::Zstd => zstd::stream::encode_all(data, 3)
+            .expect("zstd compression failed"),
+    }
+}
+
+#[allow(dead_code)]
 pub fn write_parquet(cols: &[Column], rows: &[Vec<Val>]) -> (Vec<u8>, FileStats) {
+    write_parquet_with_compression(cols, rows, ParquetCompression::Uncompressed)
+}
+
+pub fn write_parquet_with_compression(
+    cols: &[Column],
+    rows: &[Vec<Val>],
+    compression: ParquetCompression,
+) -> (Vec<u8>, FileStats) {
     let mut out = b"PAR1".to_vec();
     let mut stats = FileStats { record_count: rows.len() as i64, ..Default::default() };
     struct ChunkMeta {
         offset: i64,
-        total: i64,
+        total_uncompressed: i64,
+        total_compressed: i64,
         num_values: i64,
     }
     let mut chunks = Vec::new();
     for (ci, col) in cols.iter().enumerate() {
         let (present, vals) = encode_values(col, rows, ci);
-        let mut page = encode_def_levels(&present);
-        page.extend(vals);
+        let mut raw_page = encode_def_levels(&present);
+        raw_page.extend(vals);
+        let compressed_page = compress_page(&raw_page, compression);
+
         let mut h = Thrift::new();
         h.i32(1, 0); // DATA_PAGE
-        h.i32(2, page.len() as i32);
-        h.i32(3, page.len() as i32);
+        h.i32(2, raw_page.len() as i32);        // uncompressed_page_size
+        h.i32(3, compressed_page.len() as i32); // compressed_page_size
         h.struct_field(5);
         h.i32(1, rows.len() as i32);
         h.i32(2, 0); // PLAIN
@@ -239,14 +368,25 @@ pub fn write_parquet(cols: &[Column], rows: &[Vec<Val>]) -> (Vec<u8>, FileStats)
         h.end();
         h.end();
         let offset = out.len() as i64;
+        let hdr_len = h.buf.len() as i64;
         out.extend_from_slice(&h.buf);
-        out.extend_from_slice(&page);
-        let total = out.len() as i64 - offset;
+        out.extend_from_slice(&compressed_page);
+        let total_compressed = hdr_len + compressed_page.len() as i64;
+        let total_uncompressed = hdr_len + raw_page.len() as i64;
         let nulls = present.iter().filter(|p| !**p).count() as i64;
-        stats.column_sizes.push((col.id, total));
+        stats.column_sizes.push((col.id, total_compressed));
         stats.value_counts.push((col.id, rows.len() as i64));
         stats.null_counts.push((col.id, nulls));
-        chunks.push(ChunkMeta { offset, total, num_values: rows.len() as i64 });
+        if let Some((lo, hi)) = compute_bounds(col, rows, ci) {
+            stats.lower_bounds.push((col.id, lo));
+            stats.upper_bounds.push((col.id, hi));
+        }
+        chunks.push(ChunkMeta {
+            offset,
+            total_uncompressed,
+            total_compressed,
+            num_values: rows.len() as i64,
+        });
     }
 
     // FileMetaData
@@ -309,14 +449,14 @@ pub fn write_parquet(cols: &[Column], rows: &[Vec<Val>]) -> (Vec<u8>, FileStats)
         t.raw_i32(3);
         t.list_begin(3, T_BINARY, 1);
         t.raw_string(&c.name);
-        t.i32(4, 0); // UNCOMPRESSED
+        t.i32(4, compression.parquet_codec_id());
         t.i64(5, m.num_values);
-        t.i64(6, m.total);
-        t.i64(7, m.total);
+        t.i64(6, m.total_uncompressed);
+        t.i64(7, m.total_compressed);
         t.i64(9, m.offset);
         t.end();
         t.end();
-        total_bytes += m.total;
+        total_bytes += m.total_compressed;
     }
     t.i64(2, total_bytes);
     t.i64(3, rows.len() as i64);
@@ -352,5 +492,61 @@ mod tests {
         assert!(flen > 0 && flen < bytes.len());
         assert_eq!(stats.record_count, 2);
         assert_eq!(stats.null_counts[0], (1, 1));
+    }
+
+    #[test]
+    fn snappy_and_zstd_compression_and_min_max_bounds() {
+        let cols = vec![
+            Column { id: 1, name: "i".into(), ty: ColType::Int },
+            Column { id: 2, name: "l".into(), ty: ColType::Long },
+            Column { id: 3, name: "d".into(), ty: ColType::Double },
+            Column { id: 4, name: "s".into(), ty: ColType::String },
+            Column { id: 5, name: "b".into(), ty: ColType::Boolean },
+            Column { id: 6, name: "all_null".into(), ty: ColType::Long },
+        ];
+        let mut rows = Vec::new();
+        for k in 0..50 {
+            rows.push(vec![
+                Val::Int(10 - k),
+                Val::Long(1000 + k as i64 * 10),
+                if k == 5 { Val::Double(f64::NAN) } else { Val::Double(k as f64 * 0.5) },
+                Val::Bytes(format!("prefix-{:03}-{}", k, "a".repeat(64)).into_bytes()),
+                Val::Bool(k % 2 == 0),
+                Val::Null,
+            ]);
+        }
+
+        let (raw, stats_raw) = write_parquet_with_compression(&cols, &rows, ParquetCompression::Uncompressed);
+        let (snappy, stats_snappy) = write_parquet_with_compression(&cols, &rows, ParquetCompression::Snappy);
+        let (zstd, stats_zstd) = write_parquet_with_compression(&cols, &rows, ParquetCompression::Zstd);
+
+        for bytes in [&raw, &snappy, &zstd] {
+            assert_eq!(&bytes[..4], b"PAR1");
+            assert_eq!(&bytes[bytes.len() - 4..], b"PAR1");
+        }
+        assert!(snappy.len() < raw.len(), "snappy ({}) should be smaller than raw ({})", snappy.len(), raw.len());
+        assert!(zstd.len() < raw.len(), "zstd ({}) should be smaller than raw ({})", zstd.len(), raw.len());
+
+        // Verify lower/upper bounds for all 5 non-null columns (column 6 is all-null -> omitted)
+        assert_eq!(stats_raw.lower_bounds.len(), 5);
+        assert_eq!(stats_snappy.lower_bounds, stats_raw.lower_bounds);
+        assert_eq!(stats_zstd.upper_bounds, stats_raw.upper_bounds);
+
+        let lo_i = i32::from_le_bytes(stats_raw.lower_bounds[0].1.as_slice().try_into().unwrap());
+        let hi_i = i32::from_le_bytes(stats_raw.upper_bounds[0].1.as_slice().try_into().unwrap());
+        assert_eq!((lo_i, hi_i), (-39, 10));
+
+        let lo_l = i64::from_le_bytes(stats_raw.lower_bounds[1].1.as_slice().try_into().unwrap());
+        let hi_l = i64::from_le_bytes(stats_raw.upper_bounds[1].1.as_slice().try_into().unwrap());
+        assert_eq!((lo_l, hi_l), (1000, 1490));
+
+        let lo_d = f64::from_le_bytes(stats_raw.lower_bounds[2].1.as_slice().try_into().unwrap());
+        let hi_d = f64::from_le_bytes(stats_raw.upper_bounds[2].1.as_slice().try_into().unwrap());
+        assert_eq!((lo_d, hi_d), (0.0, 24.5));
+
+        assert!(stats_raw.lower_bounds[3].1.starts_with(b"prefix-000-"));
+        assert!(stats_raw.upper_bounds[3].1.starts_with(b"prefix-049-"));
+        assert_eq!(stats_raw.lower_bounds[4].1, vec![0u8]);
+        assert_eq!(stats_raw.upper_bounds[4].1, vec![1u8]);
     }
 }

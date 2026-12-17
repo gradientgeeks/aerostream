@@ -310,3 +310,127 @@ fn example_config_sections_parse() {
     assert_eq!(cfg.share.max_delivery_attempts, 5);
     assert_eq!(cfg.share.auto_offset_reset, "latest");
 }
+
+#[tokio::test]
+async fn write_txn_markers_v0_and_v1_appends_commit_and_abort_markers() {
+    let e = env("write_markers");
+    let pid = 777i64;
+    let epoch = 1i16;
+
+    // Seed an ongoing transactional write on ("mtopic", 0) and ("mtopic", 1)
+    {
+        let p0 = e.lm.get_partition("mtopic", 0).await.unwrap();
+        let mut g = p0.lock().await;
+        let off = g.append(b"txn-data-0").unwrap();
+        g.txn_index.note_data(pid, epoch, off);
+    }
+    {
+        let p1 = e.lm.get_partition("mtopic", 1).await.unwrap();
+        let mut g = p1.lock().await;
+        let off = g.append(b"txn-data-1").unwrap();
+        g.txn_index.note_data(pid, epoch, off);
+    }
+
+    // WriteTxnMarkers v0 (non-flexible): COMMIT on partition 0
+    let req_v0 = WriteTxnMarkersReq {
+        markers: vec![WritableTxnMarker {
+            producer_id: pid,
+            producer_epoch: epoch,
+            transaction_result: true,
+            topics: vec![("mtopic".into(), vec![0])],
+            coordinator_epoch: 5,
+        }],
+    };
+    let f0 = frame(27, 0, 10, false, &req_v0.encode(0));
+    let r0 = crate::net::kafka_server::handle_kafka_frame(&f0, &e.lm, &e.cfg).await.unwrap().unwrap();
+    let parsed0 = WriteTxnMarkersResp::decode(&r0[4..], 0).unwrap();
+    assert_eq!(parsed0.markers.len(), 1);
+    assert_eq!(parsed0.markers[0].producer_id, pid);
+    assert_eq!(parsed0.markers[0].topics, vec![("mtopic".into(), vec![(0, 0)])]);
+
+    // Partition 0 should now have control marker appended and no ongoing txn
+    {
+        let p0 = e.lm.get_partition("mtopic", 0).await.unwrap();
+        let g = p0.lock().await;
+        assert_eq!(g.next_offset, 2);
+        assert!(!g.txn_index.is_ongoing(pid));
+    }
+
+    // WriteTxnMarkers v1 (flexible): ABORT on partition 1
+    let req_v1 = WriteTxnMarkersReq {
+        markers: vec![WritableTxnMarker {
+            producer_id: pid,
+            producer_epoch: epoch,
+            transaction_result: false,
+            topics: vec![("mtopic".into(), vec![1])],
+            coordinator_epoch: 6,
+        }],
+    };
+    let f1 = frame(27, 1, 11, true, &req_v1.encode(1));
+    let r1 = crate::net::kafka_server::handle_kafka_frame(&f1, &e.lm, &e.cfg).await.unwrap().unwrap();
+    // Skip correlation_id(4) + response header v1 tag(1)
+    let parsed1 = WriteTxnMarkersResp::decode(&r1[5..], 1).unwrap();
+    assert_eq!(parsed1.markers[0].topics, vec![("mtopic".into(), vec![(1, 0)])]);
+
+    {
+        let p1 = e.lm.get_partition("mtopic", 1).await.unwrap();
+        let g = p1.lock().await;
+        assert_eq!(g.next_offset, 2);
+        assert!(!g.txn_index.is_ongoing(pid));
+        assert_eq!(g.txn_index.aborted_in_range(0, 2).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn describe_and_list_transactions_apis() {
+    let e = env("desc_list_txns");
+    let a = init(&e, "tx-alpha").await;
+    let b = init(&e, "tx-beta").await;
+
+    // tx-alpha -> Ongoing on ("orders", 0)
+    assert_eq!(add_parts(&e, "tx-alpha", a.producer_id, a.producer_epoch, "orders", &[0]).await, 0);
+    // tx-beta -> Ongoing then CompleteCommit
+    assert_eq!(add_parts(&e, "tx-beta", b.producer_id, b.producer_epoch, "orders", &[1]).await, 0);
+    assert_eq!(end_txn(&e, "tx-beta", b.producer_id, b.producer_epoch, true).await, 0);
+
+    // DescribeTransactions (ApiKey 65, v0, flexible)
+    let dreq = DescribeTransactionsReq {
+        transactional_ids: vec!["tx-alpha".into(), "tx-beta".into(), "tx-missing".into()],
+    };
+    let df = frame(65, 0, 20, true, &dreq.encode());
+    let dr = crate::net::kafka_server::handle_kafka_frame(&df, &e.lm, &e.cfg).await.unwrap().unwrap();
+    let dresp = DescribeTransactionsResp::decode(&dr[5..]).unwrap();
+    assert_eq!(dresp.transaction_states.len(), 3);
+    assert_eq!(dresp.transaction_states[0].error_code, 0);
+    assert_eq!(dresp.transaction_states[0].transaction_state, "Ongoing");
+    assert_eq!(dresp.transaction_states[0].producer_id, a.producer_id);
+    assert_eq!(dresp.transaction_states[0].topics, vec![("orders".into(), vec![0])]);
+    assert_eq!(dresp.transaction_states[1].error_code, 0);
+    assert_eq!(dresp.transaction_states[1].transaction_state, "CompleteCommit");
+    assert_eq!(dresp.transaction_states[2].error_code, err::TRANSACTIONAL_ID_NOT_FOUND);
+
+    // ListTransactions (ApiKey 66, v0, flexible) — filter by state & unknown state
+    let lreq = ListTransactionsReq {
+        state_filters: vec!["Ongoing".into(), "BogusState".into()],
+        producer_id_filters: vec![],
+    };
+    let lf = frame(66, 0, 21, true, &lreq.encode());
+    let lr = crate::net::kafka_server::handle_kafka_frame(&lf, &e.lm, &e.cfg).await.unwrap().unwrap();
+    let lresp = ListTransactionsResp::decode(&lr[5..]).unwrap();
+    assert_eq!(lresp.error_code, 0);
+    assert_eq!(lresp.unknown_state_filters, vec!["BogusState".to_string()]);
+    assert_eq!(lresp.transaction_states.len(), 1);
+    assert_eq!(lresp.transaction_states[0].transactional_id, "tx-alpha");
+
+    // ListTransactions filtered by producer_id
+    let lreq2 = ListTransactionsReq {
+        state_filters: vec![],
+        producer_id_filters: vec![b.producer_id],
+    };
+    let lf2 = frame(66, 0, 22, true, &lreq2.encode());
+    let lr2 = crate::net::kafka_server::handle_kafka_frame(&lf2, &e.lm, &e.cfg).await.unwrap().unwrap();
+    let lresp2 = ListTransactionsResp::decode(&lr2[5..]).unwrap();
+    assert_eq!(lresp2.transaction_states.len(), 1);
+    assert_eq!(lresp2.transaction_states[0].transactional_id, "tx-beta");
+    assert_eq!(lresp2.transaction_states[0].transaction_state, "CompleteCommit");
+}
