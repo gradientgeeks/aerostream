@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::avro::{self, DataFile, ManifestFile};
 use super::jsonlite::Json;
-use super::parquet::{write_parquet, Column, Val};
+use super::parquet::{write_parquet_with_compression, Column, ParquetCompression, Val};
 use crate::storage::TieredStorageProvider;
 
 // ---------------- ids ----------------
@@ -153,6 +153,7 @@ pub struct IcebergTable {
     pub namespace: String,
     pub name: String,
     pub cols: Vec<Column>,
+    pub compression: ParquetCompression,
     pub state: TableState,
 }
 
@@ -165,12 +166,25 @@ impl IcebergTable {
     }
 
     /// Opens an existing table (from its state sidecar) or prepares a new one.
+    #[allow(dead_code)]
     pub async fn open(wh: Arc<Warehouse>, namespace: &str, name: &str, cols: Vec<Column>) -> Result<Self, String> {
+        Self::open_with_compression(wh, namespace, name, cols, ParquetCompression::Uncompressed).await
+    }
+
+    /// Opens an existing table or prepares a new one with the specified Parquet compression codec.
+    pub async fn open_with_compression(
+        wh: Arc<Warehouse>,
+        namespace: &str,
+        name: &str,
+        cols: Vec<Column>,
+        compression: ParquetCompression,
+    ) -> Result<Self, String> {
         let mut t = IcebergTable {
             wh,
             namespace: namespace.to_string(),
             name: name.to_string(),
             cols,
+            compression,
             state: TableState {
                 uuid: new_uuid(),
                 version: 0,
@@ -206,7 +220,7 @@ impl IcebergTable {
         let ts = now_ms();
 
         // 1. data file
-        let (pq, stats) = write_parquet(&self.cols, &rows);
+        let (pq, stats) = write_parquet_with_compression(&self.cols, &rows, self.compression);
         let data_rel = self.rel(&format!("data/{}.parquet", uid));
         self.wh.put(&data_rel, &pq).await?;
         let df = DataFile { path: format!("{}/{}", base, data_rel), size: pq.len() as i64, stats };
@@ -295,6 +309,79 @@ impl IcebergTable {
         Ok(snapshot_id)
     }
 
+    /// Expires old snapshots from table metadata according to `max_snapshots` and/or `max_age_ms`,
+    /// always preserving the current (latest) snapshot. Returns the number of expired snapshots.
+    pub async fn expire_snapshots(
+        &mut self,
+        max_snapshots: Option<usize>,
+        max_age_ms: Option<i64>,
+    ) -> Result<usize, String> {
+        self.expire_snapshots_at(max_snapshots, max_age_ms, now_ms()).await
+    }
+
+    /// Deterministic version of `expire_snapshots` taking an explicit `current_ms` timestamp.
+    pub async fn expire_snapshots_at(
+        &mut self,
+        max_snapshots: Option<usize>,
+        max_age_ms: Option<i64>,
+        current_ms: i64,
+    ) -> Result<usize, String> {
+        if self.state.snapshots.len() <= 1 {
+            return Ok(0);
+        }
+        let orig_len = self.state.snapshots.len();
+        let current_snap_id = self.state.snapshots.last().map(|s| s.id);
+
+        let mut kept: Vec<SnapshotInfo> = self
+            .state
+            .snapshots
+            .iter()
+            .filter(|s| {
+                if Some(s.id) == current_snap_id {
+                    return true;
+                }
+                if let Some(max_age) = max_age_ms {
+                    if current_ms.saturating_sub(s.ts_ms) > max_age {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        if let Some(max_keep) = max_snapshots {
+            let keep_n = max_keep.max(1);
+            if kept.len() > keep_n {
+                kept = kept.split_off(kept.len() - keep_n);
+            }
+        }
+
+        let expired = orig_len - kept.len();
+        if expired == 0 {
+            return Ok(0);
+        }
+
+        let base = self.wh.base_uri();
+        let mut st = self.state.clone();
+        st.snapshots = kept;
+        st.last_updated_ms = current_ms;
+        st.version += 1;
+        let meta_rel = self.rel(&format!("metadata/v{}.metadata.json", st.version));
+        if st.version > 1 {
+            let prev = format!("{}/{}", base, self.rel(&format!("metadata/v{}.metadata.json", st.version - 1)));
+            st.metadata_log.push((self.state.last_updated_ms, prev));
+        }
+        let meta = self.metadata_json(&st);
+        self.wh.put(&meta_rel, meta.to_json_string().as_bytes()).await?;
+        self.wh.put(&self.rel("metadata/version-hint.text"), st.version.to_string().as_bytes()).await?;
+        self.wh
+            .put(&self.rel("metadata/aerostream-state.json"), state_json(&st).to_json_string().as_bytes())
+            .await?;
+        self.state = st;
+        Ok(expired)
+    }
+
     fn schema_json(&self) -> Json {
         Json::obj(vec![
             ("type", Json::s("struct")),
@@ -371,6 +458,7 @@ impl IcebergTable {
                 "properties",
                 Json::obj(vec![
                     ("write.format.default", Json::s("parquet")),
+                    ("write.parquet.compression-codec", Json::s(self.compression.name())),
                     ("aerostream.source-offsets", Json::Str(offsets.to_json_string())),
                 ]),
             ),
@@ -519,4 +607,57 @@ fn parse_state(j: &Json) -> Option<TableState> {
         offsets,
         metadata_log,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iceberg::parquet::ColType;
+
+    #[tokio::test]
+    async fn expire_snapshots_by_age_and_count_preserves_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let wh = Arc::new(Warehouse::local(dir.path().to_str().unwrap()));
+        let cols = vec![Column { id: 1, name: "v".into(), ty: ColType::Long }];
+        let mut table = IcebergTable::open_with_compression(
+            wh.clone(),
+            "ns",
+            "tbl",
+            cols.clone(),
+            ParquetCompression::Zstd,
+        )
+        .await
+        .unwrap();
+
+        let mut ids = Vec::new();
+        for i in 0..5i64 {
+            let sid = table
+                .commit(vec![vec![Val::Long(i)]], BTreeMap::from([(0u32, i + 1)]))
+                .await
+                .unwrap();
+            ids.push(sid);
+        }
+        // Assign deterministic timestamps: 1000, 2000, 3000, 4000, 5000
+        for (idx, s) in table.state.snapshots.iter_mut().enumerate() {
+            s.ts_ms = (idx as i64 + 1) * 1000;
+        }
+
+        // Expire snapshots older than 2500ms relative to now=5000 (drops ts=1000, 2000 -> 2 expired)
+        let expired1 = table.expire_snapshots_at(None, Some(2500), 5000).await.unwrap();
+        assert_eq!(expired1, 2);
+        assert_eq!(table.state.snapshots.len(), 3);
+        assert_eq!(table.state.snapshots.last().unwrap().id, ids[4]);
+
+        // Expire down to max_snapshots = 2 (drops ts=3000 -> 1 expired)
+        let expired2 = table.expire_snapshots_at(Some(2), None, 5000).await.unwrap();
+        assert_eq!(expired2, 1);
+        assert_eq!(table.state.snapshots.len(), 2);
+        assert_eq!(table.state.snapshots[0].id, ids[3]);
+        assert_eq!(table.state.snapshots[1].id, ids[4]);
+
+        // Reopen table from disk and confirm expired snapshots stay pruned
+        let reopened = IcebergTable::open(wh, "ns", "tbl", cols).await.unwrap();
+        assert_eq!(reopened.state.snapshots.len(), 2);
+        assert_eq!(reopened.state.snapshots.last().unwrap().id, ids[4]);
+    }
 }

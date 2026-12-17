@@ -91,6 +91,9 @@ pub fn append_payload(
             }
         }
         first_base.get_or_insert(first as i64);
+        if pid >= 0 && base_seq >= 0 {
+            let _ = log.persist_producer_state();
+        }
     }
     Some(ProduceOutcome { error: 0, base_offset: first_base.unwrap_or(log.next_offset as i64) })
 }

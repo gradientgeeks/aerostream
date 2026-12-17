@@ -30,6 +30,16 @@ pub struct IcebergConfig {
     pub namespace: String,
     pub commit_interval_secs: u64,
     pub max_rows_per_commit: usize,
+    /// Parquet compression codec: `uncompressed` (default), `snappy`, or `zstd`.
+    pub compression: String,
+    /// Optional snapshot retention cap (max snapshots kept per table).
+    pub max_snapshots: Option<usize>,
+    /// Optional snapshot retention age in milliseconds.
+    pub max_snapshot_age_ms: Option<i64>,
+    /// Optional Iceberg REST Catalog base URL (e.g. `http://127.0.0.1:8181`).
+    pub rest_catalog_url: Option<String>,
+    /// Optional Bearer token for the Iceberg REST Catalog.
+    pub rest_catalog_token: Option<String>,
     pub topics: Vec<IcebergTopicConfig>,
 }
 
@@ -41,6 +51,11 @@ impl Default for IcebergConfig {
             namespace: "aerostream".into(),
             commit_interval_secs: 60,
             max_rows_per_commit: 100_000,
+            compression: "uncompressed".into(),
+            max_snapshots: None,
+            max_snapshot_age_ms: None,
+            rest_catalog_url: None,
+            rest_catalog_token: None,
             topics: vec![],
         }
     }
@@ -52,6 +67,8 @@ pub mod avro;
 pub mod jsonlite;
 #[cfg(feature = "iceberg")]
 pub mod parquet;
+#[cfg(feature = "iceberg")]
+pub mod rest_catalog;
 #[cfg(feature = "iceberg")]
 pub mod table;
 
