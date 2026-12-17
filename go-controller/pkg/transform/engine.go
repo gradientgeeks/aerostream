@@ -221,6 +221,44 @@ func (e *Engine) DeleteTransform(name string) error {
 	return nil
 }
 
+// ExportState serializes all registered transforms to JSON (for Raft snapshots/replication).
+func (e *Engine) ExportState() ([]byte, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	out := make(map[string]*Transform, len(e.transforms))
+	for k, t := range e.transforms {
+		cp := *t
+		if t.Config != nil {
+			cfg := make(map[string]string, len(t.Config))
+			for ck, cv := range t.Config {
+				cfg[ck] = cv
+			}
+			cp.Config = cfg
+		}
+		out[k] = &cp
+	}
+	return json.Marshal(out)
+}
+
+// ImportState restores registered transforms from JSON (for Raft restore/replication).
+func (e *Engine) ImportState(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	var in map[string]*Transform
+	if err := json.Unmarshal(data, &in); err != nil {
+		return err
+	}
+	if in == nil {
+		in = make(map[string]*Transform)
+	}
+	e.mu.Lock()
+	e.transforms = in
+	e.mu.Unlock()
+	return nil
+}
+
 func (e *Engine) ExecuteTransform(t *Transform, payload []byte) (output []byte, drop bool, err error) {
 	if t == nil {
 		return nil, false, ErrInvalidTransform

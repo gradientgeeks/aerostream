@@ -19,8 +19,10 @@ import (
 
 	"github.com/golang/snappy"
 	"github.com/gradientgeeks/aerostream/go-controller/pkg/auth"
+	appconfig "github.com/gradientgeeks/aerostream/go-controller/pkg/config"
 	"github.com/gradientgeeks/aerostream/go-controller/pkg/connect"
 	"github.com/gradientgeeks/aerostream/go-controller/pkg/consensus"
+	"github.com/gradientgeeks/aerostream/go-controller/pkg/dataplane"
 	"github.com/gradientgeeks/aerostream/go-controller/pkg/schemaregistry"
 	"github.com/gradientgeeks/aerostream/go-controller/pkg/streams"
 	"github.com/gradientgeeks/aerostream/go-controller/pkg/transform"
@@ -34,10 +36,15 @@ type Server struct {
 	httpAddr         string
 	schemaRegistry   *schemaregistry.Registry
 	aclManager       *auth.AclManager
+	dataplaneStore   *dataplane.Store
 	transformEngine  *transform.Engine
 	connectorManager *connect.ConnectorManager
 	streamEngine     *streams.Engine
 	streamsOnce      sync.Once
+
+	authConfig   appconfig.AuthConfig
+	corsOrigins  []string
+	maxBodyBytes int64
 }
 
 func NewServer(raftNode *consensus.RaftNode, httpAddr string, registry ...*schemaregistry.Registry) *Server {
@@ -52,9 +59,12 @@ func NewServer(raftNode *consensus.RaftNode, httpAddr string, registry ...*schem
 		httpAddr:         httpAddr,
 		schemaRegistry:   reg,
 		aclManager:       auth.NewAclManager(),
+		dataplaneStore:   dataplane.Default(),
 		transformEngine:  transform.NewEngine(),
 		connectorManager: connect.NewManager(),
+		maxBodyBytes:     defaultMaxBodyBytes,
 	}
+	srv.attachStoresToFSM()
 	srv.initStreams()
 	return srv
 }
@@ -65,6 +75,9 @@ func (s *Server) Registry() *schemaregistry.Registry {
 
 func (s *Server) SetSchemaRegistry(r *schemaregistry.Registry) {
 	s.schemaRegistry = r
+	if s.raftNode != nil && s.raftNode.FSM != nil {
+		_ = s.raftNode.FSM.AttachStore(consensus.StoreSchemaRegistry, r)
+	}
 }
 
 func (s *Server) TransformEngine() *transform.Engine {
@@ -73,6 +86,9 @@ func (s *Server) TransformEngine() *transform.Engine {
 
 func (s *Server) SetTransformEngine(t *transform.Engine) {
 	s.transformEngine = t
+	if s.raftNode != nil && s.raftNode.FSM != nil {
+		_ = s.raftNode.FSM.AttachStore(consensus.StoreTransforms, t)
+	}
 }
 
 func (s *Server) AclManager() *auth.AclManager {
@@ -81,6 +97,20 @@ func (s *Server) AclManager() *auth.AclManager {
 
 func (s *Server) SetAclManager(m *auth.AclManager) {
 	s.aclManager = m
+	if s.raftNode != nil && s.raftNode.FSM != nil {
+		_ = s.raftNode.FSM.AttachStore(consensus.StoreAuth, m)
+	}
+}
+
+func (s *Server) DataplaneStore() *dataplane.Store {
+	return s.dataplaneStore
+}
+
+func (s *Server) SetDataplaneStore(st *dataplane.Store) {
+	s.dataplaneStore = st
+	if s.raftNode != nil && s.raftNode.FSM != nil {
+		_ = s.raftNode.FSM.AttachStore(consensus.StoreDataplane, st)
+	}
 }
 
 func (s *Server) ConnectorManager() *connect.ConnectorManager {
@@ -89,10 +119,18 @@ func (s *Server) ConnectorManager() *connect.ConnectorManager {
 
 func (s *Server) SetConnectorManager(m *connect.ConnectorManager) {
 	s.connectorManager = m
+	if s.raftNode != nil && s.raftNode.FSM != nil {
+		_ = s.raftNode.FSM.AttachStore(consensus.StoreConnect, m)
+	}
 }
 
 func (s *Server) enableCORS(w http.ResponseWriter, r *http.Request) bool {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if origin, ok := s.corsOriginFor(r.Header.Get("Origin")); ok {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		if origin != "*" {
+			w.Header().Set("Vary", "Origin")
+		}
+	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 	if r.Method == http.MethodOptions {
@@ -104,10 +142,12 @@ func (s *Server) enableCORS(w http.ResponseWriter, r *http.Request) bool {
 
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	s.registerDataplaneRoutes(mux)
+	mux.HandleFunc("/api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("/api/cluster", s.handleCluster)
 	mux.HandleFunc("/api/brokers", s.handleBrokers)
 	mux.HandleFunc("/api/brokers/", s.handleBrokerItem)
 	mux.HandleFunc("/api/topics", s.handleTopics)
+	mux.HandleFunc("/api/topics/", s.handleTopicItem)
 	mux.HandleFunc("/api/groups", s.handleGroups)
 	mux.HandleFunc("/api/groups/", s.handleGroups)
 	mux.HandleFunc("/api/lag", s.handleLag)
@@ -240,14 +280,15 @@ func (s *Server) handleTopics(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodPost {
 		var req struct {
-			Name               string `json:"name"`
-			Partitions         uint32 `json:"partitions"`
-			ReplicationFactor  uint32 `json:"replication_factor"`
-			CleanupPolicy      string `json:"cleanup_policy,omitempty"`
-			RetentionPeriod    string `json:"retention_period,omitempty"`
-			RetentionSize      string `json:"retention_size,omitempty"`
-			SegmentSize        string `json:"segment_size,omitempty"`
-			TombstoneRetention string `json:"tombstone_retention,omitempty"`
+			Name               string            `json:"name"`
+			Partitions         uint32            `json:"partitions"`
+			ReplicationFactor  uint32            `json:"replication_factor"`
+			Configs            map[string]string `json:"configs,omitempty"`
+			CleanupPolicy      string            `json:"cleanup_policy,omitempty"`
+			RetentionPeriod    string            `json:"retention_period,omitempty"`
+			RetentionSize      string            `json:"retention_size,omitempty"`
+			SegmentSize        string            `json:"segment_size,omitempty"`
+			TombstoneRetention string            `json:"tombstone_retention,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
@@ -261,7 +302,39 @@ func (s *Server) handleTopics(w http.ResponseWriter, r *http.Request) {
 			req.ReplicationFactor = 1
 		}
 
-		err := s.raftNode.Propose(consensus.CmdCreateTopic, req)
+		configs := make(map[string]string)
+		for k, v := range req.Configs {
+			configs[k] = v
+		}
+		if req.CleanupPolicy != "" {
+			configs["cleanup.policy"] = req.CleanupPolicy
+		}
+		if req.RetentionPeriod != "" {
+			configs["retention.ms"] = req.RetentionPeriod
+		}
+		if req.RetentionSize != "" {
+			configs["retention.bytes"] = req.RetentionSize
+		}
+		if req.SegmentSize != "" {
+			configs["segment.bytes"] = req.SegmentSize
+		}
+		if req.TombstoneRetention != "" {
+			configs["delete.retention.ms"] = req.TombstoneRetention
+		}
+
+		payload := struct {
+			Name              string            `json:"name"`
+			Partitions        uint32            `json:"partitions"`
+			ReplicationFactor uint32            `json:"replication_factor"`
+			Configs           map[string]string `json:"configs,omitempty"`
+		}{
+			Name:              req.Name,
+			Partitions:        req.Partitions,
+			ReplicationFactor: req.ReplicationFactor,
+			Configs:           configs,
+		}
+
+		err := s.raftNode.Propose(consensus.CmdCreateTopic, payload)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("failed to create topic: %v", err), http.StatusInternalServerError)
 			return
@@ -315,6 +388,80 @@ func (s *Server) handleTopics(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	json.NewEncoder(w).Encode(topics)
+}
+
+// handleTopicItem handles /api/topics/{name}/assign and /api/topics/{name}/partitions/assign
+// to wire consensus.CmdAssignPartitions to a REST admin endpoint.
+func (s *Server) handleTopicItem(w http.ResponseWriter, r *http.Request) {
+	if s.enableCORS(w, r) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+
+	sub := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/topics/"), "/")
+	if sub == "" {
+		s.handleTopics(w, r)
+		return
+	}
+
+	parts := strings.Split(sub, "/")
+	topicName, err := url.PathUnescape(parts[0])
+	if err != nil || topicName == "" {
+		writeError(w, http.StatusBadRequest, 400, "invalid topic name")
+		return
+	}
+
+	isAssign := (len(parts) == 2 && parts[1] == "assign") ||
+		(len(parts) == 3 && parts[1] == "partitions" && parts[2] == "assign")
+	if !isAssign {
+		writeError(w, http.StatusNotFound, 404, "not found")
+		return
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		writeError(w, http.StatusMethodNotAllowed, 405, "method not allowed")
+		return
+	}
+	if s.raftNode == nil {
+		writeError(w, http.StatusInternalServerError, 500, "raft node not initialized")
+		return
+	}
+
+	var req struct {
+		Partitions map[uint32]*consensus.PartitionState `json:"partitions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, 400, fmt.Sprintf("invalid request body: %v", err))
+		return
+	}
+	if len(req.Partitions) == 0 {
+		writeError(w, http.StatusBadRequest, 400, "partitions assignment map is required")
+		return
+	}
+
+	payload := struct {
+		Topic      string                               `json:"topic"`
+		Partitions map[uint32]*consensus.PartitionState `json:"partitions"`
+	}{
+		Topic:      topicName,
+		Partitions: req.Partitions,
+	}
+
+	if err := s.raftNode.Propose(consensus.CmdAssignPartitions, payload); err != nil {
+		var ae *consensus.AdminError
+		if errors.As(err, &ae) && ae.Code == consensus.ErrUnknownTopicOrPartition {
+			writeError(w, http.StatusNotFound, 404, ae.Msg)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, 500, fmt.Sprintf("failed to assign partitions: %v", err))
+		return
+	}
+
+	meta := s.raftNode.FSM.GetMetadata([]string{topicName})
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success":    true,
+		"topic":      topicName,
+		"partitions": meta.Topics[topicName].Partitions,
+	})
 }
 
 func buildAllConsumerGroups(meta consensus.ClusterState) []interface{} {
@@ -1178,7 +1325,12 @@ func (s *Server) handleSubjects(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.Method == http.MethodDelete {
-			versions, err := s.schemaRegistry.DeleteSubject(subject)
+			var versions []int
+			err := s.mutateAndSync(consensus.StoreSchemaRegistry, s.schemaRegistry, func() error {
+				var delErr error
+				versions, delErr = s.schemaRegistry.DeleteSubject(subject)
+				return delErr
+			})
 			if err != nil {
 				if errors.Is(err, schemaregistry.ErrReadOnlyMode) {
 					writeError(w, http.StatusUnprocessableEntity, 42205, err.Error())
@@ -1260,7 +1412,12 @@ func (s *Server) handleSubjects(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusUnprocessableEntity, 42201, "Schema cannot be empty")
 				return
 			}
-			id, _, err := s.schemaRegistry.RegisterSchema(subject, req.getSchemaType(), schemaStr)
+			var id int64
+			err := s.mutateAndSync(consensus.StoreSchemaRegistry, s.schemaRegistry, func() error {
+				var regErr error
+				id, _, regErr = s.schemaRegistry.RegisterSchema(subject, req.getSchemaType(), schemaStr)
+				return regErr
+			})
 			if err != nil {
 				if errors.Is(err, schemaregistry.ErrReadOnlyMode) {
 					writeError(w, http.StatusUnprocessableEntity, 42205, err.Error())
@@ -1519,8 +1676,15 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			levelStr = req.CompatibilityLevel
 		}
 		level := schemaregistry.CompatibilityLevel(strings.ToUpper(strings.TrimSpace(levelStr)))
-		if err := s.schemaRegistry.SetCompatibility(subject, level); err != nil {
-			writeError(w, http.StatusUnprocessableEntity, 42203, fmt.Sprintf("Invalid compatibility level: %v", err))
+		err := s.mutateAndSync(consensus.StoreSchemaRegistry, s.schemaRegistry, func() error {
+			return s.schemaRegistry.SetCompatibility(subject, level)
+		})
+		if err != nil {
+			if errors.Is(err, schemaregistry.ErrInvalidCompatLevel) {
+				writeError(w, http.StatusUnprocessableEntity, 42203, fmt.Sprintf("Invalid compatibility level: %v", err))
+				return
+			}
+			writeError(w, http.StatusInternalServerError, 500, err.Error())
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -1639,7 +1803,9 @@ func (s *Server) handleAcls(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, 400, fmt.Sprintf("Invalid JSON request body: %v", err))
 				return
 			}
-			if err := s.aclManager.AddRule(&rule); err != nil {
+			if err := s.mutateAndSync(consensus.StoreAuth, s.aclManager, func() error {
+				return s.aclManager.AddRule(&rule)
+			}); err != nil {
 				writeError(w, http.StatusBadRequest, 400, err.Error())
 				return
 			}
@@ -1664,7 +1830,9 @@ func (s *Server) handleAcls(w http.ResponseWriter, r *http.Request) {
 
 		switch r.Method {
 		case http.MethodDelete:
-			if err := s.aclManager.DeleteRule(ruleID); err != nil {
+			if err := s.mutateAndSync(consensus.StoreAuth, s.aclManager, func() error {
+				return s.aclManager.DeleteRule(ruleID)
+			}); err != nil {
 				writeError(w, http.StatusNotFound, 404, err.Error())
 				return
 			}
@@ -1702,12 +1870,30 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case http.MethodPost:
-		var u auth.User
-		if err := json.NewDecoder(r.Body).Decode(&u); err != nil {
+		var req struct {
+			Username string    `json:"username"`
+			Role     auth.Role `json:"role"`
+			Password string    `json:"password,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, 400, fmt.Sprintf("Invalid JSON request body: %v", err))
 			return
 		}
-		if err := s.aclManager.AddUser(&u); err != nil {
+		u := auth.User{
+			Username: req.Username,
+			Role:     req.Role,
+		}
+		if req.Password != "" {
+			hash, err := auth.HashPassword(req.Password)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, 400, err.Error())
+				return
+			}
+			u.PasswordHash = hash
+		}
+		if err := s.mutateAndSync(consensus.StoreAuth, s.aclManager, func() error {
+			return s.aclManager.AddUser(&u)
+		}); err != nil {
 			writeError(w, http.StatusBadRequest, 400, err.Error())
 			return
 		}
@@ -1748,7 +1934,9 @@ func (s *Server) handleTransforms(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("invalid transform payload: %v", err), http.StatusBadRequest)
 			return
 		}
-		if err := s.transformEngine.RegisterTransform(&t); err != nil {
+		if err := s.mutateAndSync(consensus.StoreTransforms, s.transformEngine, func() error {
+			return s.transformEngine.RegisterTransform(&t)
+		}); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -1797,7 +1985,9 @@ func (s *Server) handleTransformItem(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(t)
 
 		case http.MethodDelete:
-			if err := s.transformEngine.DeleteTransform(name); err != nil {
+			if err := s.mutateAndSync(consensus.StoreTransforms, s.transformEngine, func() error {
+				return s.transformEngine.DeleteTransform(name)
+			}); err != nil {
 				http.Error(w, err.Error(), http.StatusNotFound)
 				return
 			}
@@ -1822,7 +2012,9 @@ func (s *Server) handleTransformItem(w http.ResponseWriter, r *http.Request) {
 
 		switch action {
 		case "pause":
-			if err := s.transformEngine.PauseTransform(name); err != nil {
+			if err := s.mutateAndSync(consensus.StoreTransforms, s.transformEngine, func() error {
+				return s.transformEngine.PauseTransform(name)
+			}); err != nil {
 				http.Error(w, err.Error(), http.StatusNotFound)
 				return
 			}
@@ -1833,7 +2025,9 @@ func (s *Server) handleTransformItem(w http.ResponseWriter, r *http.Request) {
 			})
 
 		case "resume":
-			if err := s.transformEngine.ResumeTransform(name); err != nil {
+			if err := s.mutateAndSync(consensus.StoreTransforms, s.transformEngine, func() error {
+				return s.transformEngine.ResumeTransform(name)
+			}); err != nil {
 				http.Error(w, err.Error(), http.StatusNotFound)
 				return
 			}
@@ -2156,7 +2350,9 @@ func (s *Server) handleConnectors(w http.ResponseWriter, r *http.Request) {
 				TasksCount: req.TasksCount,
 			}
 
-			if err := s.connectorManager.RegisterConnector(conn); err != nil {
+			if err := s.mutateAndSync(consensus.StoreConnect, s.connectorManager, func() error {
+				return s.connectorManager.RegisterConnector(conn)
+			}); err != nil {
 				if errors.Is(err, connect.ErrConnectorExists) {
 					writeError(w, http.StatusConflict, 409, fmt.Sprintf("Connector %s already exists", req.Name))
 					return
@@ -2206,7 +2402,9 @@ func (s *Server) handleConnectors(w http.ResponseWriter, r *http.Request) {
 			return
 
 		case http.MethodDelete:
-			if err := s.connectorManager.DeleteConnector(name); err != nil {
+			if err := s.mutateAndSync(consensus.StoreConnect, s.connectorManager, func() error {
+				return s.connectorManager.DeleteConnector(name)
+			}); err != nil {
 				writeError(w, http.StatusNotFound, 404, fmt.Sprintf("Connector %s not found", name))
 				return
 			}
@@ -2259,7 +2457,12 @@ func (s *Server) handleConnectors(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusBadRequest, 400, "invalid JSON configuration")
 					return
 				}
-				updated, err := s.connectorManager.UpdateConnectorConfig(name, cfg)
+				var updated *connect.Connector
+				err := s.mutateAndSync(consensus.StoreConnect, s.connectorManager, func() error {
+					var uErr error
+					updated, uErr = s.connectorManager.UpdateConnectorConfig(name, cfg)
+					return uErr
+				})
 				if err != nil {
 					writeError(w, http.StatusNotFound, 404, err.Error())
 					return
@@ -2277,7 +2480,9 @@ func (s *Server) handleConnectors(w http.ResponseWriter, r *http.Request) {
 			}
 			includeTasks := r.URL.Query().Get("includeTasks") == "true"
 			onlyFailed := r.URL.Query().Get("onlyFailed") == "true"
-			if err := s.connectorManager.RestartConnector(name, includeTasks, onlyFailed); err != nil {
+			if err := s.mutateAndSync(consensus.StoreConnect, s.connectorManager, func() error {
+				return s.connectorManager.RestartConnector(name, includeTasks, onlyFailed)
+			}); err != nil {
 				writeError(w, http.StatusNotFound, 404, fmt.Sprintf("Connector %s not found", name))
 				return
 			}
@@ -2289,7 +2494,9 @@ func (s *Server) handleConnectors(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusMethodNotAllowed, 405, "Method not allowed")
 				return
 			}
-			if err := s.connectorManager.PauseConnector(name); err != nil {
+			if err := s.mutateAndSync(consensus.StoreConnect, s.connectorManager, func() error {
+				return s.connectorManager.PauseConnector(name)
+			}); err != nil {
 				writeError(w, http.StatusNotFound, 404, fmt.Sprintf("Connector %s not found", name))
 				return
 			}
@@ -2305,7 +2512,9 @@ func (s *Server) handleConnectors(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusMethodNotAllowed, 405, "Method not allowed")
 				return
 			}
-			if err := s.connectorManager.ResumeConnector(name); err != nil {
+			if err := s.mutateAndSync(consensus.StoreConnect, s.connectorManager, func() error {
+				return s.connectorManager.ResumeConnector(name)
+			}); err != nil {
 				writeError(w, http.StatusNotFound, 404, fmt.Sprintf("Connector %s not found", name))
 				return
 			}
@@ -2321,7 +2530,9 @@ func (s *Server) handleConnectors(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusMethodNotAllowed, 405, "Method not allowed")
 				return
 			}
-			if err := s.connectorManager.StopConnector(name); err != nil {
+			if err := s.mutateAndSync(consensus.StoreConnect, s.connectorManager, func() error {
+				return s.connectorManager.StopConnector(name)
+			}); err != nil {
 				writeError(w, http.StatusNotFound, 404, fmt.Sprintf("Connector %s not found", name))
 				return
 			}
@@ -2358,7 +2569,9 @@ func (s *Server) handleConnectors(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusMethodNotAllowed, 405, "Method not allowed")
 					return
 				}
-				if err := s.connectorManager.ResetConnectorTopics(name); err != nil {
+				if err := s.mutateAndSync(consensus.StoreConnect, s.connectorManager, func() error {
+					return s.connectorManager.ResetConnectorTopics(name)
+				}); err != nil {
 					writeError(w, http.StatusNotFound, 404, fmt.Sprintf("Connector %s not found", name))
 					return
 				}
@@ -2405,7 +2618,9 @@ func (s *Server) handleConnectors(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusMethodNotAllowed, 405, "Method not allowed")
 					return
 				}
-				if err := s.connectorManager.RestartTask(name, taskID); err != nil {
+				if err := s.mutateAndSync(consensus.StoreConnect, s.connectorManager, func() error {
+					return s.connectorManager.RestartTask(name, taskID)
+				}); err != nil {
 					writeError(w, http.StatusNotFound, 404, fmt.Sprintf("Task %d not found for connector %s: %v", taskID, name, err))
 					return
 				}

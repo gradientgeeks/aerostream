@@ -73,21 +73,46 @@ type ConsumerGroupState struct {
 	Assignments       map[string][]PartitionTopic `json:"assignments"` // key: member_id
 }
 
+// StateStore represents a control-plane subsystem whose state is replicated
+// through Raft and persisted in Raft snapshots.
+type StateStore interface {
+	ExportState() ([]byte, error)
+	ImportState(data []byte) error
+}
+
+// Well-known control-plane store names persisted in Raft FSM state.
+const (
+	StoreSchemaRegistry = "schema_registry"
+	StoreAuth           = "auth"
+	StoreDataplane      = "dataplane"
+	StoreTransforms     = "transforms"
+	StoreConnect        = "connect"
+)
+
 // ClusterState is the state replicated by Raft
 type ClusterState struct {
 	Brokers        map[uint32]*BrokerStatus       `json:"brokers"`
 	Topics         map[string]*TopicState         `json:"topics"`
 	ConsumerGroups map[string]*ConsumerGroupState `json:"consumer_groups"`
 	Offsets        map[string]int64               `json:"offsets"` // key: "group_id/topic/partition" (see offsetKey)
+
+	// Replicated control-plane store states
+	SchemaRegistryState json.RawMessage `json:"schema_registry_state,omitempty"`
+	AuthState           json.RawMessage `json:"auth_state,omitempty"`
+	DataplaneState      json.RawMessage `json:"dataplane_state,omitempty"`
+	TransformsState     json.RawMessage `json:"transforms_state,omitempty"`
+	ConnectState        json.RawMessage `json:"connect_state,omitempty"`
 }
 
 // FSM implements raft.FSM
 type FSM struct {
-	mu    sync.RWMutex
-	state ClusterState
+	mu     sync.RWMutex
+	state  ClusterState
+	stores map[string]StateStore
 
 	// Cluster tunables (sourced from config).
 	brokerInactiveTimeout time.Duration
+	groupSessionTimeout   time.Duration
 	replicaLagTolerance   int64
 }
 
@@ -102,9 +127,94 @@ func NewFSM(brokerInactiveTimeout time.Duration, replicaLagTolerance int64) *FSM
 			ConsumerGroups: make(map[string]*ConsumerGroupState),
 			Offsets:        make(map[string]int64),
 		},
+		stores:                make(map[string]StateStore),
 		brokerInactiveTimeout: brokerInactiveTimeout,
+		groupSessionTimeout:   30 * time.Second,
 		replicaLagTolerance:   replicaLagTolerance,
 	}
+}
+
+// SetGroupSessionTimeout sets the timeout after which silent consumer group
+// members are evicted during CmdCleanInactive.
+func (f *FSM) SetGroupSessionTimeout(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if d > 0 {
+		f.groupSessionTimeout = d
+	}
+}
+
+// AttachStore binds a live control-plane store to the FSM so that Raft log
+// applications and snapshot restores automatically hydrate it. If the FSM
+// already holds persisted state for name (e.g. from startup log replay or
+// snapshot restore), it is immediately imported into store.
+func (f *FSM) AttachStore(name string, store StateStore) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stores == nil {
+		f.stores = make(map[string]StateStore)
+	}
+	if store == nil {
+		delete(f.stores, name)
+		return nil
+	}
+	f.stores[name] = store
+	if data := f.getStoreStateLocked(name); len(data) > 0 {
+		return store.ImportState(data)
+	}
+	return nil
+}
+
+func (f *FSM) getStoreStateLocked(name string) json.RawMessage {
+	switch name {
+	case StoreSchemaRegistry:
+		return f.state.SchemaRegistryState
+	case StoreAuth:
+		return f.state.AuthState
+	case StoreDataplane:
+		return f.state.DataplaneState
+	case StoreTransforms:
+		return f.state.TransformsState
+	case StoreConnect:
+		return f.state.ConnectState
+	default:
+		return nil
+	}
+}
+
+func (f *FSM) setStoreStateLocked(name string, data json.RawMessage) bool {
+	cp := append(json.RawMessage(nil), data...)
+	switch name {
+	case StoreSchemaRegistry:
+		f.state.SchemaRegistryState = cp
+	case StoreAuth:
+		f.state.AuthState = cp
+	case StoreDataplane:
+		f.state.DataplaneState = cp
+	case StoreTransforms:
+		f.state.TransformsState = cp
+	case StoreConnect:
+		f.state.ConnectState = cp
+	default:
+		return false
+	}
+	return true
+}
+
+func (f *FSM) hydrateAttachedStoresLocked() error {
+	var firstErr error
+	for _, name := range []string{StoreSchemaRegistry, StoreAuth, StoreDataplane, StoreTransforms, StoreConnect} {
+		store, ok := f.stores[name]
+		if !ok || store == nil {
+			continue
+		}
+		if data := f.getStoreStateLocked(name); len(data) > 0 {
+			if err := store.ImportState(data); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 // Command types
@@ -114,6 +224,7 @@ const (
 	CmdCreateTopic       = "create_topic"
 	CmdAssignPartitions  = "assign_partitions"
 	CmdJoinConsumerGroup = "join_consumer_group"
+	CmdHeartbeatGroup    = "heartbeat_group"
 	CmdRebalanceGroup    = "rebalance_group"
 	CmdCommitOffset      = "commit_offset"
 	CmdCleanInactive     = "clean_inactive"
@@ -124,6 +235,9 @@ const (
 	CmdCreatePartitions = "create_partitions"
 	CmdAlterTopicConfig = "alter_topic_config"
 	CmdElectLeader      = "elect_leader"
+
+	// Control-plane store replication
+	CmdSyncStoreState = "sync_store_state"
 )
 
 // AdminError is returned from Apply for admin commands; Code is the Kafka protocol error code.
@@ -137,6 +251,7 @@ func (e *AdminError) Error() string { return e.Msg }
 // Kafka error codes used by admin commands.
 const (
 	ErrUnknownTopicOrPartition int32 = 3
+	ErrUnknownMemberID         int32 = 25
 	ErrTopicAlreadyExists      int32 = 36
 	ErrInvalidPartitions       int32 = 37
 	ErrInvalidReplicaAssign    int32 = 39
@@ -149,6 +264,16 @@ const (
 type Command struct {
 	Op      string          `json:"op"`
 	Payload json.RawMessage `json:"payload"`
+	// Timestamp is the leader-stamped Unix timestamp in nanoseconds for deterministic FSM replay.
+	// When 0 (legacy logs or direct test calls), cmdTime falls back safely to time.Now().UTC().
+	Timestamp int64 `json:"timestamp,omitempty"`
+}
+
+func cmdTime(ts int64) time.Time {
+	if ts > 0 {
+		return time.Unix(0, ts).UTC()
+	}
+	return time.Now().UTC()
 }
 
 // offsetKey formats the composite map key for consumer group partition offsets.
@@ -161,6 +286,8 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 	if err := json.Unmarshal(log.Data, &cmd); err != nil {
 		return err
 	}
+
+	now := cmdTime(cmd.Timestamp)
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -179,7 +306,7 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 				ID:        payload.ID,
 				Host:      payload.Host,
 				Port:      payload.Port,
-				LastSeen:  time.Now(),
+				LastSeen:  now,
 				Active:    true,
 				Rack:      payload.Rack,
 				KafkaPort: payload.KafkaPort,
@@ -198,7 +325,7 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		}
 		if err := json.Unmarshal(cmd.Payload, &payload); err == nil {
 			if broker, exists := f.state.Brokers[payload.ID]; exists {
-				broker.LastSeen = time.Now()
+				broker.LastSeen = now
 				broker.Active = true
 				f.reelectLeaderless(payload.ID)
 			}
@@ -213,7 +340,7 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 					}
 				}
 			}
-			f.updateISRAndHW()
+			f.updateISRAndHW(now)
 		}
 
 	case CmdDrainBroker:
@@ -282,7 +409,7 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 					}
 				}
 			}
-			f.updateISRAndHW()
+			f.updateISRAndHW(now)
 		}
 
 	case CmdCreateTopic:
@@ -352,7 +479,7 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 				}
 			}
 			f.state.Topics[payload.Name] = topic
-			f.updateISRAndHW()
+			f.updateISRAndHW(now)
 		}
 
 	case CmdAssignPartitions:
@@ -361,15 +488,33 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 			Partitions map[uint32]*PartitionState `json:"partitions"`
 		}
 		if err := json.Unmarshal(cmd.Payload, &payload); err == nil {
-			if t, exists := f.state.Topics[payload.Topic]; exists {
-				for pID, pState := range payload.Partitions {
-					t.Partitions[pID] = pState
-					if t.Partitions[pID].ReplicaOffsets == nil {
-						t.Partitions[pID].ReplicaOffsets = make(map[uint32]int64)
+			t, exists := f.state.Topics[payload.Topic]
+			if !exists {
+				return &AdminError{Code: ErrUnknownTopicOrPartition, Msg: fmt.Sprintf("This server does not host topic '%s'.", payload.Topic)}
+			}
+			for pID, pState := range payload.Partitions {
+				if pState == nil {
+					continue
+				}
+				cp := *pState
+				cp.PartitionID = pID
+				if cp.LeaderID == 0 && len(cp.ReplicaIDs) > 0 {
+					cp.LeaderID = cp.ReplicaIDs[0]
+				}
+				if len(cp.ISR) == 0 && len(cp.ReplicaIDs) > 0 {
+					cp.ISR = append([]uint32(nil), cp.ReplicaIDs...)
+				}
+				if cp.ReplicaOffsets == nil {
+					cp.ReplicaOffsets = make(map[uint32]int64)
+				}
+				for _, rID := range cp.ReplicaIDs {
+					if _, ok := cp.ReplicaOffsets[rID]; !ok {
+						cp.ReplicaOffsets[rID] = 0
 					}
 				}
-				f.updateISRAndHW()
+				t.Partitions[pID] = &cp
 			}
+			f.updateISRAndHW(now)
 		}
 
 	case CmdJoinConsumerGroup:
@@ -390,7 +535,7 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 					Generation:        0,
 					Members:           make(map[string]*GroupMember),
 					Assignments:       make(map[string][]PartitionTopic),
-					LastRebalanceTime: time.Now(),
+					LastRebalanceTime: now,
 				}
 				f.state.ConsumerGroups[payload.GroupID] = g
 			}
@@ -400,7 +545,7 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 				m = &GroupMember{
 					ID:                 payload.MemberID,
 					Topics:             payload.Topics,
-					LastSeen:           time.Now(),
+					LastSeen:           now,
 					ClientHost:         payload.ClientHost,
 					UserAgent:          payload.UserAgent,
 					AssignedPartitions: make([]PartitionTopic, 0),
@@ -409,7 +554,7 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 				g.Members[payload.MemberID] = m
 			} else {
 				m.Topics = payload.Topics
-				m.LastSeen = time.Now()
+				m.LastSeen = now
 				if payload.ClientHost != "" {
 					m.ClientHost = payload.ClientHost
 				}
@@ -419,7 +564,24 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 			}
 
 			// Trigger a rebalance!
-			f.rebalanceGroup(g)
+			f.rebalanceGroup(g, now)
+		}
+
+	case CmdHeartbeatGroup:
+		var payload struct {
+			GroupID  string `json:"group_id"`
+			MemberID string `json:"member_id"`
+		}
+		if err := json.Unmarshal(cmd.Payload, &payload); err == nil {
+			g, exists := f.state.ConsumerGroups[payload.GroupID]
+			if !exists {
+				return &AdminError{Code: ErrUnknownMemberID, Msg: fmt.Sprintf("consumer group %q not found", payload.GroupID)}
+			}
+			m, exists := g.Members[payload.MemberID]
+			if !exists {
+				return &AdminError{Code: ErrUnknownMemberID, Msg: fmt.Sprintf("member %q not found in group %q", payload.MemberID, payload.GroupID)}
+			}
+			m.LastSeen = now
 		}
 
 	case CmdRebalanceGroup:
@@ -428,7 +590,7 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 		}
 		if err := json.Unmarshal(cmd.Payload, &payload); err == nil {
 			if g, exists := f.state.ConsumerGroups[payload.GroupID]; exists {
-				f.rebalanceGroup(g)
+				f.rebalanceGroup(g, now)
 			}
 		}
 
@@ -473,7 +635,7 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 			Manual   map[uint32][]uint32 `json:"manual,omitempty"`
 		}
 		if err := json.Unmarshal(cmd.Payload, &payload); err == nil {
-			return f.applyCreatePartitions(payload.Name, payload.NewTotal, payload.Manual)
+			return f.applyCreatePartitions(payload.Name, payload.NewTotal, payload.Manual, now)
 		}
 
 	case CmdAlterTopicConfig:
@@ -506,26 +668,71 @@ func (f *FSM) Apply(log *raft.Log) interface{} {
 			Unclean   bool   `json:"unclean"`
 		}
 		if err := json.Unmarshal(cmd.Payload, &payload); err == nil {
-			return f.applyElectLeader(payload.Topic, payload.Partition, payload.Unclean)
+			return f.applyElectLeader(payload.Topic, payload.Partition, payload.Unclean, now)
 		}
 
 	case CmdCleanInactive:
-		// Clean inactive brokers and trigger failover if they were partition leaders
-		now := time.Now()
-		for _, broker := range f.state.Brokers {
+		// Clean inactive brokers (in deterministic broker ID order) and trigger failover.
+		brokerIDs := make([]uint32, 0, len(f.state.Brokers))
+		for id := range f.state.Brokers {
+			brokerIDs = append(brokerIDs, id)
+		}
+		sort.Slice(brokerIDs, func(i, j int) bool { return brokerIDs[i] < brokerIDs[j] })
+		for _, id := range brokerIDs {
+			broker := f.state.Brokers[id]
 			if broker.Active && now.Sub(broker.LastSeen) > f.brokerInactiveTimeout {
 				broker.Active = false
 				f.handleBrokerFailure(broker.ID)
 			}
 		}
-		f.updateISRAndHW()
+
+		// Evict stale consumer group members past groupSessionTimeout and rebalance.
+		if f.groupSessionTimeout > 0 {
+			groupIDs := make([]string, 0, len(f.state.ConsumerGroups))
+			for gid := range f.state.ConsumerGroups {
+				groupIDs = append(groupIDs, gid)
+			}
+			sort.Strings(groupIDs)
+			for _, gid := range groupIDs {
+				g := f.state.ConsumerGroups[gid]
+				evicted := false
+				for mID, m := range g.Members {
+					if !m.LastSeen.IsZero() && now.Sub(m.LastSeen) > f.groupSessionTimeout {
+						delete(g.Members, mID)
+						delete(g.Assignments, mID)
+						evicted = true
+					}
+				}
+				if evicted {
+					f.rebalanceGroup(g, now)
+				}
+			}
+		}
+
+		f.updateISRAndHW(now)
+
+	case CmdSyncStoreState:
+		var payload struct {
+			Store string          `json:"store"`
+			Data  json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal(cmd.Payload, &payload); err != nil {
+			return err
+		}
+		if !f.setStoreStateLocked(payload.Store, payload.Data) {
+			return fmt.Errorf("unknown control-plane store %q", payload.Store)
+		}
+		if store, ok := f.stores[payload.Store]; ok && store != nil {
+			if err := store.ImportState(payload.Data); err != nil {
+				return err
+			}
+		}
 	}
 
 	return nil
 }
 
-func (f *FSM) updateISRAndHW() {
-	now := time.Now()
+func (f *FSM) updateISRAndHW(now time.Time) {
 	for _, topic := range f.state.Topics {
 		for _, partition := range topic.Partitions {
 			leaderID := partition.LeaderID
@@ -585,6 +792,7 @@ func (f *FSM) getActiveBrokerIDs() []uint32 {
 			ids = append(ids, id)
 		}
 	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	return ids
 }
 
@@ -659,7 +867,7 @@ func (f *FSM) handleBrokerFailure(failedID uint32) {
 	}
 }
 
-func (f *FSM) rebalanceGroup(g *ConsumerGroupState) {
+func (f *FSM) rebalanceGroup(g *ConsumerGroupState, now time.Time) {
 	if g == nil {
 		return
 	}
@@ -667,7 +875,7 @@ func (f *FSM) rebalanceGroup(g *ConsumerGroupState) {
 	g.State = "STABLE"
 	g.Generation++
 	g.RebalanceCount++
-	g.LastRebalanceTime = time.Now()
+	g.LastRebalanceTime = now
 
 	if g.Members == nil {
 		g.Members = make(map[string]*GroupMember)
@@ -997,6 +1205,22 @@ func (f *FSM) GetMetadata(topics []string) ClusterState {
 		res.Offsets[k] = v
 	}
 
+	if len(f.state.SchemaRegistryState) > 0 {
+		res.SchemaRegistryState = append(json.RawMessage(nil), f.state.SchemaRegistryState...)
+	}
+	if len(f.state.AuthState) > 0 {
+		res.AuthState = append(json.RawMessage(nil), f.state.AuthState...)
+	}
+	if len(f.state.DataplaneState) > 0 {
+		res.DataplaneState = append(json.RawMessage(nil), f.state.DataplaneState...)
+	}
+	if len(f.state.TransformsState) > 0 {
+		res.TransformsState = append(json.RawMessage(nil), f.state.TransformsState...)
+	}
+	if len(f.state.ConnectState) > 0 {
+		res.ConnectState = append(json.RawMessage(nil), f.state.ConnectState...)
+	}
+
 	return res
 }
 
@@ -1035,11 +1259,24 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	if err := json.Unmarshal(data, &state); err != nil {
 		return err
 	}
+	if state.Brokers == nil {
+		state.Brokers = make(map[uint32]*BrokerStatus)
+	}
+	if state.Topics == nil {
+		state.Topics = make(map[string]*TopicState)
+	}
+	if state.ConsumerGroups == nil {
+		state.ConsumerGroups = make(map[string]*ConsumerGroupState)
+	}
+	if state.Offsets == nil {
+		state.Offsets = make(map[string]int64)
+	}
 
 	f.mu.Lock()
 	f.state = state
+	err = f.hydrateAttachedStoresLocked()
 	f.mu.Unlock()
-	return nil
+	return err
 }
 
 type fsmSnapshot struct {
@@ -1082,7 +1319,7 @@ func (f *FSM) placementBrokers() []placement.Broker {
 	return out
 }
 
-func (f *FSM) applyCreatePartitions(name string, newTotal uint32, manual map[uint32][]uint32) interface{} {
+func (f *FSM) applyCreatePartitions(name string, newTotal uint32, manual map[uint32][]uint32, now time.Time) interface{} {
 	t, ok := f.state.Topics[name]
 	if !ok {
 		return &AdminError{Code: ErrUnknownTopicOrPartition, Msg: fmt.Sprintf("This server does not host topic '%s'.", name)}
@@ -1133,11 +1370,11 @@ func (f *FSM) applyCreatePartitions(name string, newTotal uint32, manual map[uin
 		}
 		t.Partitions[pid] = ps
 	}
-	f.updateISRAndHW()
+	f.updateISRAndHW(now)
 	return nil
 }
 
-func (f *FSM) applyElectLeader(topic string, partition uint32, unclean bool) interface{} {
+func (f *FSM) applyElectLeader(topic string, partition uint32, unclean bool, now time.Time) interface{} {
 	t, ok := f.state.Topics[topic]
 	if !ok {
 		return &AdminError{Code: ErrUnknownTopicOrPartition, Msg: "unknown topic"}
@@ -1167,7 +1404,7 @@ func (f *FSM) applyElectLeader(topic string, partition uint32, unclean bool) int
 			return &AdminError{Code: ErrEligibleLeadersNA, Msg: "Preferred replica is not in sync or not alive."}
 		}
 		p.LeaderID = preferred
-		f.updateISRAndHW()
+		f.updateISRAndHW(now)
 		return nil
 	}
 	// Unclean: pick the most caught-up live replica.
@@ -1185,6 +1422,6 @@ func (f *FSM) applyElectLeader(topic string, partition uint32, unclean bool) int
 		return &AdminError{Code: ErrElectionNotNeeded, Msg: "Leader is already the best available replica."}
 	}
 	p.LeaderID = best
-	f.updateISRAndHW()
+	f.updateISRAndHW(now)
 	return nil
 }

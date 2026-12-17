@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1061,4 +1062,34 @@ func deepCopyConnector(c *Connector) *Connector {
 		LastError:        c.LastError,
 		CreatedAt:        c.CreatedAt,
 	}
+}
+
+// ExportState serializes all connector configurations and states to JSON (for Raft snapshots/replication).
+func (cm *ConnectorManager) ExportState() ([]byte, error) {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+
+	out := make(map[string]*Connector, len(cm.connectors))
+	for k, c := range cm.connectors {
+		out[k] = deepCopyConnector(c)
+	}
+	return json.Marshal(out)
+}
+
+// ImportState restores connector configurations and states from JSON (for Raft restore/replication).
+func (cm *ConnectorManager) ImportState(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	var in map[string]*Connector
+	if err := json.Unmarshal(data, &in); err != nil {
+		return err
+	}
+	if in == nil {
+		in = make(map[string]*Connector)
+	}
+	cm.mu.Lock()
+	cm.connectors = in
+	cm.mu.Unlock()
+	return nil
 }

@@ -68,6 +68,7 @@ func NewRaftNode(cfg appconfig.ControllerConfig) (*RaftNode, error) {
 	}
 
 	fsm := NewFSM(cfg.Cluster.BrokerInactiveTimeout(), cfg.Cluster.ReplicaLagTolerance)
+	fsm.SetGroupSessionTimeout(cfg.Cluster.GroupSessionTimeout())
 
 	// With a data dir the Raft log, current term and vote are durable (BoltDB) next to the snapshots,
 	// so a restarted node keeps its state and a whole-quorum restart recovers (like KRaft's metadata log
@@ -134,6 +135,7 @@ func NewRaftNode(cfg appconfig.ControllerConfig) (*RaftNode, error) {
 // Propose applies a state change to the Raft consensus group.
 // It will fail if this node is not currently the cluster leader.
 func (rn *RaftNode) Propose(op string, payload interface{}) error {
+	now := time.Now().UTC().UnixNano()
 	if rn.Raft == nil {
 		if rn.FSM == nil {
 			return fmt.Errorf("raft node not initialized")
@@ -143,8 +145,9 @@ func (rn *RaftNode) Propose(op string, payload interface{}) error {
 			return err
 		}
 		cmd := Command{
-			Op:      op,
-			Payload: rawPayload,
+			Op:        op,
+			Payload:   rawPayload,
+			Timestamp: now,
 		}
 		data, err := json.Marshal(cmd)
 		if err != nil {
@@ -168,8 +171,9 @@ func (rn *RaftNode) Propose(op string, payload interface{}) error {
 	}
 
 	cmd := Command{
-		Op:      op,
-		Payload: rawPayload,
+		Op:        op,
+		Payload:   rawPayload,
+		Timestamp: now,
 	}
 
 	data, err := json.Marshal(cmd)
