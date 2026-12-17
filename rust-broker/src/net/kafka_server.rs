@@ -121,7 +121,7 @@ impl KafkaServer {
                 match acceptor {
                     Some(acc) => match accept_kafka_tls(acc, stream, peer_addr, &cfg).await {
                         Ok((tls_stream, principal)) => {
-                            if let Err(e) = handle_kafka_connection(tls_stream, log_manager, cfg, principal).await {
+                            if let Err(e) = handle_kafka_connection(tls_stream, log_manager, cfg, principal, peer_addr.ip().to_string()).await {
                                 debug!("[AeroMQ Kafka] Connection ended for {}: {:?}", peer_addr, e);
                             }
                         }
@@ -130,7 +130,7 @@ impl KafkaServer {
                         }
                     },
                     None => {
-                        if let Err(e) = handle_kafka_connection(stream, log_manager, cfg, None).await {
+                        if let Err(e) = handle_kafka_connection(stream, log_manager, cfg, None, peer_addr.ip().to_string()).await {
                             debug!("[AeroMQ Kafka] Connection ended for {}: {:?}", peer_addr, e);
                         }
                     }
@@ -176,6 +176,7 @@ async fn handle_kafka_connection<S: AsyncRead + AsyncWrite + Unpin>(
     log_manager: Arc<LogManager>,
     cfg: Arc<BrokerConfig>,
     initial_principal: Option<String>,
+    peer_ip: String,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Socket-buffer/TCP_QUICKACK tuning happens on the raw `TcpStream` before the TLS handshake
     // (see `KafkaServer::run`), since it needs `AsRawFd` and this function is generic over both
@@ -213,6 +214,7 @@ async fn handle_kafka_connection<S: AsyncRead + AsyncWrite + Unpin>(
         stream.read_exact(&mut frame_buf).await?;
 
         let mut ctx = RequestCtx::new(None, conn_sasl.authenticated_user());
+        ctx.peer_ip = peer_ip.clone();
         ctx.sasl_state = conn_sasl.clone();
         let resp = handle_kafka_frame_ctx(&frame_buf, &log_manager, &cfg, &mut ctx, &mut partition_cache).await?;
         conn_sasl = ctx.sasl_state;
@@ -300,13 +302,33 @@ async fn handle_kafka_frame_inner(
     let correlation_id = cursor.get_i32();
     let client_id = read_kafka_string(&mut cursor)?;
     let prev_user = ctx.user.clone();
+    let prev_peer_ip = ctx.peer_ip.clone();
     let prev_sasl = ctx.sasl_state.clone();
     *ctx = RequestCtx::new(client_id.as_deref(), Some(&prev_user));
+    ctx.peer_ip = prev_peer_ip;
     ctx.sasl_state = prev_sasl;
     if !quota::manager().is_empty() {
         // Throttle owed from earlier request-time usage is reported on this response too.
         ctx.base_throttle_ms = quota::manager().peek(quota::Metric::Request, &ctx.user, &ctx.client_id);
         ctx.throttle_ms = ctx.base_throttle_ms;
+    }
+
+    // Enforce SASL authentication when enabled: only ApiVersions (18), SaslHandshake (17),
+    // and SaslAuthenticate (36) are permitted on unauthenticated connections.
+    if cfg.auth.sasl_enabled
+        && !ctx.sasl_state.is_authenticated()
+        && !matches!(api_key, 17 | 18 | 36)
+    {
+        warn!(
+            "[AeroMQ Kafka] Rejecting unauthenticated request api_key={} (SASL required)",
+            api_key
+        );
+        return Err(format!(
+            "SASL_AUTHENTICATION_FAILED (code {}): authentication required before api_key {}",
+            crate::kafka::sasl::ERR_SASL_AUTHENTICATION_FAILED,
+            api_key
+        )
+        .into());
     }
 
     match api_key {
@@ -318,7 +340,13 @@ async fn handle_kafka_frame_inner(
         17 => {
             // SaslHandshake
             let rest = &frame[cursor.position() as usize..];
-            let resp = crate::kafka::sasl::handle_sasl_handshake(api_version, correlation_id, rest, &mut ctx.sasl_state)?;
+            let resp = crate::kafka::sasl::handle_sasl_handshake_with_cfg(
+                api_version,
+                correlation_id,
+                rest,
+                &mut ctx.sasl_state,
+                Some(cfg),
+            )?;
             Ok(Some(resp))
         }
         36 => {
@@ -330,9 +358,23 @@ async fn handle_kafka_frame_inner(
             }
             Ok(Some(resp))
         }
+        29 | 30 | 31 => {
+            // ACL APIs: DescribeAcls (29), CreateAcls (30), DeleteAcls (31)
+            let rest = &frame[cursor.position() as usize..];
+            let resp = crate::kafka::acl::handle_acl_frame(
+                api_key,
+                api_version,
+                correlation_id,
+                rest,
+                cfg,
+                &ctx.user,
+                &ctx.peer_ip,
+            )?;
+            Ok(Some(resp))
+        }
         3 => {
             // Metadata
-            let resp = handle_metadata(correlation_id, api_version, &mut cursor, log_manager, cfg).await?;
+            let resp = handle_metadata(correlation_id, api_version, &mut cursor, log_manager, cfg, ctx).await?;
             Ok(Some(resp))
         }
         0 => {
@@ -361,7 +403,19 @@ async fn handle_kafka_frame_inner(
                 let st = crate::kafka::admin::init(cfg, log_manager);
                 let client_id = ctx.client_id.clone();
                 let body = &frame[cursor.position() as usize..];
-                if let Some(res) = crate::kafka::admin::dispatch(&st, api_key, api_version, correlation_id, &client_id, body).await {
+                if let Some(res) = crate::kafka::admin::dispatch_with_auth(
+                    &st,
+                    cfg,
+                    api_key,
+                    api_version,
+                    correlation_id,
+                    &client_id,
+                    &ctx.user,
+                    &ctx.peer_ip,
+                    body,
+                )
+                .await
+                {
                     return res.map(Some).map_err(|e| e.into());
                 }
             }
@@ -392,10 +446,11 @@ fn handle_api_versions(
         (3, 0, 5),  // Metadata: v0 - v5
         (18, 0, 3), // ApiVersions: v0 - v3
     ];
-    // Transactions (22/24/25/26/28), share groups (76-79), and SASL (17/36).
+    // Transactions (22/24/25/26/28), share groups (76-79), SASL (17/36), and ACLs (29/30/31).
     apis.extend_from_slice(&crate::txn::api::TXN_API_VERSIONS);
     apis.extend_from_slice(&crate::share::api::SHARE_API_VERSIONS);
     apis.extend_from_slice(&crate::kafka::sasl::SASL_API_VERSIONS);
+    apis.extend_from_slice(&crate::kafka::acl::ACL_API_VERSIONS);
     apis.extend_from_slice(crate::kafka::admin::ADMIN_APIS);
     apis.sort();
 
@@ -434,13 +489,15 @@ async fn handle_metadata(
     cursor: &mut io::Cursor<&[u8]>,
     log_manager: &Arc<LogManager>,
     cfg: &Arc<BrokerConfig>,
+    ctx: &RequestCtx,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     // Cluster view (brokers with racks, real partition layout) from the controller-fed topology cache
     // (kept fresh by the refresh loop started in `admin::init` at broker startup).
     let snap = crate::topology::TopologyCache::global().snapshot();
-    handle_metadata_with_snapshot(correlation_id, api_version, cursor, log_manager, cfg, snap).await
+    handle_metadata_with_snapshot_and_ctx(correlation_id, api_version, cursor, log_manager, cfg, snap, ctx).await
 }
 
+#[allow(dead_code)]
 pub(crate) async fn handle_metadata_with_snapshot(
     correlation_id: i32,
     api_version: i16,
@@ -448,6 +505,18 @@ pub(crate) async fn handle_metadata_with_snapshot(
     log_manager: &Arc<LogManager>,
     cfg: &Arc<BrokerConfig>,
     snap: Arc<crate::topology::Snapshot>,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    handle_metadata_with_snapshot_and_ctx(correlation_id, api_version, cursor, log_manager, cfg, snap, &RequestCtx::default()).await
+}
+
+pub(crate) async fn handle_metadata_with_snapshot_and_ctx(
+    correlation_id: i32,
+    api_version: i16,
+    cursor: &mut io::Cursor<&[u8]>,
+    log_manager: &Arc<LogManager>,
+    cfg: &Arc<BrokerConfig>,
+    snap: Arc<crate::topology::Snapshot>,
+    ctx: &RequestCtx,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let mut requested_topics = Vec::new();
     if cursor.remaining() >= 4 {
@@ -463,6 +532,7 @@ pub(crate) async fn handle_metadata_with_snapshot(
 
     let my_id = cfg.id as i32;
     let cluster = !snap.brokers.is_empty();
+    let requested_explicit = !requested_topics.is_empty();
 
     // If no specific topics requested (empty or null array), list known topics from the cluster + local logs
     let topics_to_report: Vec<String> = if requested_topics.is_empty() {
@@ -526,8 +596,44 @@ pub(crate) async fn handle_metadata_with_snapshot(
     }
 
     // TopicMetadata array
+    let topics_to_report: Vec<String> = if cfg.auth.acl_enabled && !requested_explicit {
+        // When listing all topics, filter out topics the principal cannot Describe.
+        topics_to_report
+            .into_iter()
+            .filter(|t| {
+                crate::kafka::acl::authorize(
+                    cfg,
+                    &ctx.user,
+                    &ctx.peer_ip,
+                    crate::kafka::acl::ResourceType::Topic,
+                    t,
+                    crate::kafka::acl::AclOperation::Describe,
+                )
+            })
+            .collect()
+    } else {
+        topics_to_report
+    };
     buf.put_i32(topics_to_report.len() as i32);
     for topic_name in topics_to_report {
+        let authorized = !cfg.auth.acl_enabled
+            || crate::kafka::acl::authorize(
+                cfg,
+                &ctx.user,
+                &ctx.peer_ip,
+                crate::kafka::acl::ResourceType::Topic,
+                &topic_name,
+                crate::kafka::acl::AclOperation::Describe,
+            );
+        if !authorized {
+            buf.put_i16(crate::kafka::acl::ERR_TOPIC_AUTHORIZATION_FAILED);
+            put_kafka_string(&mut buf, Some(&topic_name));
+            if api_version >= 1 {
+                buf.put_u8(0); // IsInternal: false
+            }
+            buf.put_i32(0); // empty partitions
+            continue;
+        }
         buf.put_i16(0); // ErrorCode: 0 (NONE)
         put_kafka_string(&mut buf, Some(&topic_name));
 
@@ -605,6 +711,18 @@ async fn handle_produce(
     let acks = cursor.get_i16();
     let _timeout_ms = cursor.get_i32();
 
+    let txn_authz_ok = match transactional_id.as_deref() {
+        Some(tid) if cfg.auth.acl_enabled => crate::kafka::acl::authorize(
+            cfg,
+            &ctx.user,
+            &ctx.peer_ip,
+            crate::kafka::acl::ResourceType::TransactionalId,
+            tid,
+            crate::kafka::acl::AclOperation::Write,
+        ),
+        _ => true,
+    };
+
     let topics_count = cursor.get_i32();
     let mut topic_results = Vec::new();
 
@@ -612,6 +730,15 @@ async fn handle_produce(
         let topic_name = read_kafka_string(cursor)?.unwrap_or_default();
         let partitions_count = cursor.get_i32();
         let mut part_results = Vec::new();
+        let topic_authz_ok = !cfg.auth.acl_enabled
+            || crate::kafka::acl::authorize(
+                cfg,
+                &ctx.user,
+                &ctx.peer_ip,
+                crate::kafka::acl::ResourceType::Topic,
+                &topic_name,
+                crate::kafka::acl::AclOperation::Write,
+            );
 
         for _ in 0..partitions_count {
             let partition_index = cursor.get_i32();
@@ -624,6 +751,24 @@ async fn handle_produce(
                 let pos = cursor.position() as usize;
                 let raw_records_slice = &cursor.get_ref()[pos..pos + records_size as usize];
                 cursor.set_position((pos + records_size as usize) as u64);
+
+                if !txn_authz_ok {
+                    part_results.push((
+                        partition_index,
+                        crate::kafka::acl::ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED,
+                        -1,
+                    ));
+                    continue;
+                }
+                if !topic_authz_ok {
+                    part_results.push((
+                        partition_index,
+                        crate::kafka::acl::ERR_TOPIC_AUTHORIZATION_FAILED,
+                        -1,
+                    ));
+                    continue;
+                }
+
                 produced_bytes += raw_records_slice.len() as u64;
 
                 // Compression: validate codec/body, and re-encode when the topic forces a codec.
@@ -887,15 +1032,28 @@ pub(crate) async fn handle_fetch_with_topo(
     // Resolve every requested partition once, up front, instead of once per long-poll retry (get_partition is an
     // async RwLock+hashmap lookup). Each partition's own Notify is fetched lazily, only if a wait actually turns
     // out to be needed (see below) — most Fetches under load are satisfied on the first pass and never need it.
-    let mut resolved: Vec<(String, Vec<(i32, i64, i32, Option<Arc<tokio::sync::Mutex<crate::log::manager::PartitionLog>>>)>)> =
+    let mut resolved: Vec<(String, bool, Vec<(i32, i64, i32, Option<Arc<tokio::sync::Mutex<crate::log::manager::PartitionLog>>>)>)> =
         Vec::with_capacity(requested.len());
     for (topic_name, parts) in &requested {
+        let topic_authz_ok = !cfg.auth.acl_enabled
+            || crate::kafka::acl::authorize(
+                cfg,
+                &ctx.user,
+                &ctx.peer_ip,
+                crate::kafka::acl::ResourceType::Topic,
+                topic_name,
+                crate::kafka::acl::AclOperation::Read,
+            );
         let mut rparts = Vec::with_capacity(parts.len());
         for &(partition_index, fetch_offset, partition_max_bytes) in parts {
-            let log = resolve_partition(partition_cache, log_manager, topic_name, partition_index).await.ok();
+            let log = if topic_authz_ok {
+                resolve_partition(partition_cache, log_manager, topic_name, partition_index).await.ok()
+            } else {
+                None
+            };
             rparts.push((partition_index, fetch_offset, partition_max_bytes, log));
         }
-        resolved.push((topic_name.clone(), rparts));
+        resolved.push((topic_name.clone(), topic_authz_ok, rparts));
     }
 
     // Long polling (like Kafka's purgatory): if fewer than `min_bytes` are available, wait up to `max_wait_ms` for an
@@ -908,7 +1066,7 @@ pub(crate) async fn handle_fetch_with_topo(
         let mut must_answer = false; // errors / replica redirects are returned without waiting
         let mut remaining = max_bytes.max(0) as u64;
 
-        for (topic_name, parts) in &resolved {
+        for (topic_name, topic_authz_ok, parts) in &resolved {
             let mut part_results = Vec::new();
 
             for (partition_index, fetch_offset, partition_max_bytes, log_opt) in parts {
@@ -918,12 +1076,16 @@ pub(crate) async fn handle_fetch_with_topo(
                 let mut last_stable_offset = 0i64;
                 let mut aborted: Option<Vec<(i64, i64)>> = None;
                 let mut record_set = Vec::new();
-                let mut error_code = 0i16;
+                let mut error_code = if *topic_authz_ok {
+                    0i16
+                } else {
+                    crate::kafka::acl::ERR_TOPIC_AUTHORIZATION_FAILED
+                };
                 let mut preferred_replica = -1i32;
                 let mut hw_cap: Option<i64> = None;
 
                 // KIP-392 routing (consumers only: replica_id == -1) using the controller-fed topology.
-                if replica_id < 0 {
+                if error_code == 0 && replica_id < 0 {
                     if let Some(info) = topo.partition(topic_name, partition_index) {
                         if info.leader == my_id {
                             let snap = topo.snapshot();
@@ -1021,7 +1183,7 @@ pub(crate) async fn handle_fetch_with_topo(
         // Notify, one Box::pin per partition to wait on it). Most Fetches under load are satisfied above and never
         // reach this branch, so it would be wasted work on every request if done eagerly at the top of the loop.
         let mut notifies = Vec::new();
-        for (_, parts) in &resolved {
+        for (_, _, parts) in &resolved {
             for (_, _, _, log_opt) in parts {
                 if let Some(log) = log_opt {
                     notifies.push(log.lock().await.append_notify.clone());
@@ -1304,14 +1466,15 @@ mod tests {
                 + crate::txn::api::TXN_API_VERSIONS.len()
                 + crate::share::api::SHARE_API_VERSIONS.len()
                 + crate::kafka::sasl::SASL_API_VERSIONS.len()
+                + crate::kafka::acl::ACL_API_VERSIONS.len()
         );
         let mut keys = Vec::new();
         for _ in 0..num_keys {
             keys.push(cursor.get_i16());
             cursor.advance(4); // min/max version
         }
-        // Transactions (22/24/25/26/28), share groups (76-79), and SASL (17/36) are advertised.
-        for k in [17i16, 22, 24, 25, 26, 28, 36, 76, 77, 78, 79] {
+        // Transactions (22/24/25/26/28), share groups (76-79), SASL (17/36), and ACLs (29/30/31) are advertised.
+        for k in [17i16, 22, 24, 25, 26, 28, 29, 30, 31, 36, 76, 77, 78, 79] {
             assert!(keys.contains(&k), "missing api key {}", k);
         }
     }
@@ -1334,7 +1497,7 @@ mod tests {
         put_kafka_string(&mut req, Some("test-topic"));
 
         let mut cursor = io::Cursor::new(req.as_ref());
-        let resp = handle_metadata(5678, 0, &mut cursor, &log_mgr, &cfg).await.unwrap();
+        let resp = handle_metadata(5678, 0, &mut cursor, &log_mgr, &cfg, &RequestCtx::default()).await.unwrap();
 
         let mut resp_cursor = io::Cursor::new(resp.as_slice());
         assert_eq!(resp_cursor.get_i32(), 5678); // correlation_id
@@ -1954,6 +2117,7 @@ mod topology_tests {
                 + crate::txn::api::TXN_API_VERSIONS.len()
                 + crate::share::api::SHARE_API_VERSIONS.len()
                 + crate::kafka::sasl::SASL_API_VERSIONS.len()
+                + crate::kafka::acl::ACL_API_VERSIONS.len()
         );
         let mut keys = vec![];
         for _ in 0..n {
@@ -2225,5 +2389,399 @@ mod topology_tests {
         c.advance(4 + 4);
         assert_eq!(c.get_i16(), 0);
         assert_eq!(c.get_i64(), 1);
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use crate::kafka::acl::{
+        self, AclOperation, AclPermissionType, PatternType, ResourceType,
+        API_KEY_CREATE_ACLS, API_KEY_DELETE_ACLS, API_KEY_DESCRIBE_ACLS,
+        ERR_NONE, ERR_TOPIC_AUTHORIZATION_FAILED,
+    };
+    use crate::kafka::sasl::{ERR_SASL_AUTHENTICATION_FAILED, SaslState};
+
+    fn build_frame(api_key: i16, api_version: i16, corr_id: i32, client_id: &str, body: &[u8]) -> Vec<u8> {
+        let mut buf = BytesMut::new();
+        buf.put_i16(api_key);
+        buf.put_i16(api_version);
+        buf.put_i32(corr_id);
+        put_kafka_string(&mut buf, Some(client_id));
+        buf.put_slice(body);
+        buf.to_vec()
+    }
+
+    fn metadata_frame(corr_id: i32, topic: &str) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.put_i32(1);
+        put_kafka_string(&mut body, Some(topic));
+        build_frame(3, 1, corr_id, "test-client", &body)
+    }
+
+    fn produce_frame(corr_id: i32, topic: &str, payload: &[u8]) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.put_i16(1); // acks = 1
+        body.put_i32(1000); // timeout_ms
+        body.put_i32(1); // 1 topic
+        put_kafka_string(&mut body, Some(topic));
+        body.put_i32(1); // 1 partition
+        body.put_i32(0); // partition 0
+        body.put_i32(payload.len() as i32);
+        body.put_slice(payload);
+        build_frame(0, 1, corr_id, "test-client", &body)
+    }
+
+    fn fetch_frame(corr_id: i32, topic: &str) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.put_i32(-1); // replica_id
+        body.put_i32(10); // max_wait_ms
+        body.put_i32(1); // min_bytes
+        body.put_i32(1); // 1 topic
+        put_kafka_string(&mut body, Some(topic));
+        body.put_i32(1); // 1 partition
+        body.put_i32(0); // partition 0
+        body.put_i64(0); // fetch_offset
+        body.put_i32(65536); // max_bytes
+        build_frame(1, 0, corr_id, "test-client", &body)
+    }
+
+    fn parse_produce_v1_error(resp: &[u8]) -> i16 {
+        let mut c = io::Cursor::new(resp);
+        let _corr = c.get_i32();
+        assert_eq!(c.get_i32(), 1); // 1 topic
+        let _topic = read_kafka_string(&mut c).unwrap();
+        assert_eq!(c.get_i32(), 1); // 1 partition
+        let _part = c.get_i32();
+        c.get_i16() // error_code
+    }
+
+    fn parse_fetch_v0_error(resp: &[u8]) -> (i16, usize) {
+        let mut c = io::Cursor::new(resp);
+        let _corr = c.get_i32();
+        assert_eq!(c.get_i32(), 1); // 1 topic
+        let _topic = read_kafka_string(&mut c).unwrap();
+        assert_eq!(c.get_i32(), 1); // 1 partition
+        let _part = c.get_i32();
+        let err = c.get_i16();
+        let _hw = c.get_i64();
+        let rec_len = c.get_i32().max(0) as usize;
+        (err, rec_len)
+    }
+
+    #[tokio::test]
+    async fn sasl_enforcement_rejects_unauthenticated_and_allows_after_plain_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_mgr = Arc::new(LogManager::new(dir.path(), 1));
+        let mut cfg = BrokerConfig::default();
+        cfg.auth.sasl_enabled = true;
+        cfg.auth.users.insert("svc".to_string(), "top-secret".to_string());
+        let cfg = Arc::new(cfg);
+
+        let mut ctx = RequestCtx::default();
+        let mut cache = PartitionCache::new();
+
+        // 1. Unauthenticated Metadata, Produce, Fetch are all rejected
+        for frame in [
+            metadata_frame(1, "orders"),
+            produce_frame(2, "orders", b"hello"),
+            fetch_frame(3, "orders"),
+        ] {
+            let err = handle_kafka_frame_ctx(&frame, &log_mgr, &cfg, &mut ctx, &mut cache)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("SASL_AUTHENTICATION_FAILED"),
+                "expected SASL_AUTHENTICATION_FAILED, got: {err}"
+            );
+        }
+
+        // 2. ApiVersions is allowed before auth
+        let api_v = build_frame(18, 0, 4, "test-client", &[]);
+        let resp = handle_kafka_frame_ctx(&api_v, &log_mgr, &cfg, &mut ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(i16::from_be_bytes([resp[4], resp[5]]), 0);
+
+        // 3. SaslHandshake(PLAIN) succeeds
+        let mut hs_body = Wr::new(false);
+        hs_body.str("PLAIN");
+        let hs = build_frame(17, 1, 5, "test-client", &hs_body.finish());
+        let resp = handle_kafka_frame_ctx(&hs, &log_mgr, &cfg, &mut ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(i16::from_be_bytes([resp[4], resp[5]]), 0);
+
+        // 4. SaslAuthenticate with bad password fails and does not authenticate
+        let mut bad_auth = Wr::new(false);
+        bad_auth.bytes(b"\0svc\0wrong-pw");
+        let auth_bad = build_frame(36, 1, 6, "test-client", &bad_auth.finish());
+        let resp = handle_kafka_frame_ctx(&auth_bad, &log_mgr, &cfg, &mut ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(i16::from_be_bytes([resp[4], resp[5]]), ERR_SASL_AUTHENTICATION_FAILED);
+        assert!(!ctx.sasl_state.is_authenticated());
+        assert!(
+            handle_kafka_frame_ctx(&metadata_frame(7, "orders"), &log_mgr, &cfg, &mut ctx, &mut cache)
+                .await
+                .is_err()
+        );
+
+        // 5. Re-handshake + valid SaslAuthenticate succeeds
+        let _ = handle_kafka_frame_ctx(&hs, &log_mgr, &cfg, &mut ctx, &mut cache).await.unwrap();
+        let mut good_auth = Wr::new(false);
+        good_auth.bytes(b"\0svc\0top-secret");
+        let auth_good = build_frame(36, 1, 8, "test-client", &good_auth.finish());
+        let resp = handle_kafka_frame_ctx(&auth_good, &log_mgr, &cfg, &mut ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(i16::from_be_bytes([resp[4], resp[5]]), 0);
+        assert!(ctx.sasl_state.is_authenticated());
+        assert_eq!(ctx.user, "svc");
+
+        // 6. Now Produce and Fetch succeed
+        let resp = handle_kafka_frame_ctx(&produce_frame(9, "orders", b"hello-world"), &log_mgr, &cfg, &mut ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_produce_v1_error(&resp), 0);
+
+        let resp = handle_kafka_frame_ctx(&fetch_frame(10, "orders"), &log_mgr, &cfg, &mut ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        let (err, rec_len) = parse_fetch_v0_error(&resp);
+        assert_eq!(err, 0);
+        assert!(rec_len > 0);
+    }
+
+    #[tokio::test]
+    async fn sasl_disabled_by_default_allows_unauthenticated_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_mgr = Arc::new(LogManager::new(dir.path(), 1));
+        let cfg = Arc::new(BrokerConfig::default());
+        let mut ctx = RequestCtx::default();
+        let mut cache = PartitionCache::new();
+
+        let resp = handle_kafka_frame_ctx(&produce_frame(1, "open", b"data"), &log_mgr, &cfg, &mut ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_produce_v1_error(&resp), 0);
+    }
+
+    #[tokio::test]
+    async fn acl_enforcement_on_produce_fetch_metadata_admin_and_acl_apis() {
+        let _guard = acl::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        acl::store().clear();
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_mgr = Arc::new(LogManager::new(dir.path(), 1));
+        let mut cfg = BrokerConfig::default();
+        cfg.auth.acl_enabled = true;
+        cfg.auth.super_users = vec!["admin".to_string()];
+        let cfg = Arc::new(cfg);
+
+        let mut alice_ctx = RequestCtx::new(Some("alice-client"), Some("alice"));
+        alice_ctx.sasl_state = SaslState::Authenticated { user: "alice".to_string() };
+        alice_ctx.peer_ip = "10.1.2.3".to_string();
+
+        let mut admin_ctx = RequestCtx::new(Some("admin-client"), Some("admin"));
+        admin_ctx.sasl_state = SaslState::Authenticated { user: "admin".to_string() };
+        admin_ctx.peer_ip = "127.0.0.1".to_string();
+
+        let mut cache = PartitionCache::new();
+
+        // 1. Alice has no ACLs -> Produce, Fetch, Metadata, CreateTopics, DeleteTopics all denied (29)
+        let resp = handle_kafka_frame_ctx(&produce_frame(1, "orders", b"msg1"), &log_mgr, &cfg, &mut alice_ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_produce_v1_error(&resp), ERR_TOPIC_AUTHORIZATION_FAILED);
+
+        let resp = handle_kafka_frame_ctx(&fetch_frame(2, "orders"), &log_mgr, &cfg, &mut alice_ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_fetch_v0_error(&resp), (ERR_TOPIC_AUTHORIZATION_FAILED, 0));
+
+        // Metadata for "orders" returns TOPIC_AUTHORIZATION_FAILED (29)
+        let resp = handle_kafka_frame_ctx(&metadata_frame(3, "orders"), &log_mgr, &cfg, &mut alice_ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let mut c = io::Cursor::new(resp.as_slice());
+            let _corr = c.get_i32();
+            let nb = c.get_i32();
+            for _ in 0..nb {
+                let _id = c.get_i32();
+                let _h = read_kafka_string(&mut c).unwrap();
+                let _p = c.get_i32();
+                let _rack = read_kafka_string(&mut c).unwrap();
+            }
+            let _ctrl = c.get_i32();
+            assert_eq!(c.get_i32(), 1); // 1 topic
+            assert_eq!(c.get_i16(), ERR_TOPIC_AUTHORIZATION_FAILED);
+        }
+
+        // Admin CreateTopics (ApiKey 19 v0) denied for alice -> TOPIC_AUTHORIZATION_FAILED (29)
+        {
+            let mut cw = Wr::new(false);
+            cw.arr(1).str("secret-topic").i32(1).i16(1).arr(0).arr(0).i32(1000);
+            let frame = build_frame(19, 0, 4, "alice-client", &cw.finish());
+            let resp = handle_kafka_frame_ctx(&frame, &log_mgr, &cfg, &mut alice_ctx, &mut cache)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut rd = Rd::new(&resp, false);
+            assert_eq!(rd.i32().unwrap(), 4);
+            assert_eq!(rd.arr().unwrap(), 1);
+            assert_eq!(rd.str().unwrap(), "secret-topic");
+            assert_eq!(rd.i16().unwrap(), ERR_TOPIC_AUTHORIZATION_FAILED);
+        }
+
+        // Admin DeleteTopics (ApiKey 20 v0) denied for alice -> TOPIC_AUTHORIZATION_FAILED (29)
+        {
+            let mut dw = Wr::new(false);
+            dw.arr(1).str("orders").i32(1000);
+            let frame = build_frame(20, 0, 5, "alice-client", &dw.finish());
+            let resp = handle_kafka_frame_ctx(&frame, &log_mgr, &cfg, &mut alice_ctx, &mut cache)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut rd = Rd::new(&resp, false);
+            assert_eq!(rd.i32().unwrap(), 5);
+            assert_eq!(rd.arr().unwrap(), 1);
+            assert_eq!(rd.str().unwrap(), "orders");
+            assert_eq!(rd.i16().unwrap(), ERR_TOPIC_AUTHORIZATION_FAILED);
+        }
+
+        // 2. Super-user admin grants alice Write + Read on "orders" via CreateAcls (ApiKey 30 v2)
+        {
+            let mut cw = Wr::new(true);
+            cw.tagged(); // request header v2 tagged fields
+            cw.arr(2);
+            for op in [AclOperation::Write, AclOperation::Read] {
+                cw.i8(ResourceType::Topic.as_i8())
+                    .str("orders")
+                    .i8(PatternType::Literal.as_i8())
+                    .str("User:alice")
+                    .str("*")
+                    .i8(op.as_i8())
+                    .i8(AclPermissionType::Allow.as_i8())
+                    .tagged();
+            }
+            cw.tagged();
+            let frame = build_frame(API_KEY_CREATE_ACLS, 2, 10, "admin-client", &cw.finish());
+            let resp = handle_kafka_frame_ctx(&frame, &log_mgr, &cfg, &mut admin_ctx, &mut cache)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut rd = Rd::new(&resp, true);
+            assert_eq!(rd.i32().unwrap(), 10);
+            rd.tagged().unwrap();
+            assert_eq!(rd.i32().unwrap(), 0);
+            assert_eq!(rd.arr().unwrap(), 2);
+            for _ in 0..2 {
+                assert_eq!(rd.i16().unwrap(), ERR_NONE);
+                assert_eq!(rd.nstr().unwrap(), None);
+                rd.tagged().unwrap();
+            }
+        }
+
+        // 3. Super-user describes ACLs via DescribeAcls (ApiKey 29 v2)
+        {
+            let mut dw = Wr::new(true);
+            dw.tagged();
+            dw.i8(ResourceType::Topic.as_i8())
+                .nstr(Some("orders"))
+                .i8(PatternType::Any.as_i8())
+                .nstr(Some("User:alice"))
+                .nstr(None)
+                .i8(AclOperation::Any.as_i8())
+                .i8(AclPermissionType::Any.as_i8())
+                .tagged();
+            let frame = build_frame(API_KEY_DESCRIBE_ACLS, 2, 11, "admin-client", &dw.finish());
+            let resp = handle_kafka_frame_ctx(&frame, &log_mgr, &cfg, &mut admin_ctx, &mut cache)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut rd = Rd::new(&resp, true);
+            assert_eq!(rd.i32().unwrap(), 11);
+            rd.tagged().unwrap();
+            assert_eq!(rd.i32().unwrap(), 0);
+            assert_eq!(rd.i16().unwrap(), ERR_NONE);
+            let _ = rd.nstr().unwrap();
+            assert_eq!(rd.arr().unwrap(), 1); // 1 resource group
+            assert_eq!(rd.i8().unwrap(), ResourceType::Topic.as_i8());
+            assert_eq!(rd.str().unwrap(), "orders");
+            assert_eq!(rd.i8().unwrap(), PatternType::Literal.as_i8());
+            assert_eq!(rd.arr().unwrap(), 2); // Write + Read
+        }
+
+        // 4. Now alice can Produce and Fetch on "orders"
+        let resp = handle_kafka_frame_ctx(&produce_frame(12, "orders", b"authorized-payload"), &log_mgr, &cfg, &mut alice_ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_produce_v1_error(&resp), ERR_NONE);
+
+        let resp = handle_kafka_frame_ctx(&fetch_frame(13, "orders"), &log_mgr, &cfg, &mut alice_ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        let (err, rec_len) = parse_fetch_v0_error(&resp);
+        assert_eq!(err, ERR_NONE);
+        assert!(rec_len > 0);
+
+        // 5. Super-user revokes alice's Write ACL via DeleteAcls (ApiKey 31 v2)
+        {
+            let mut delw = Wr::new(true);
+            delw.tagged();
+            delw.arr(1);
+            delw.i8(ResourceType::Topic.as_i8())
+                .nstr(Some("orders"))
+                .i8(PatternType::Literal.as_i8())
+                .nstr(Some("User:alice"))
+                .nstr(None)
+                .i8(AclOperation::Write.as_i8())
+                .i8(AclPermissionType::Allow.as_i8())
+                .tagged();
+            delw.tagged();
+            let frame = build_frame(API_KEY_DELETE_ACLS, 2, 14, "admin-client", &delw.finish());
+            let resp = handle_kafka_frame_ctx(&frame, &log_mgr, &cfg, &mut admin_ctx, &mut cache)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut rd = Rd::new(&resp, true);
+            assert_eq!(rd.i32().unwrap(), 14);
+            rd.tagged().unwrap();
+            assert_eq!(rd.i32().unwrap(), 0);
+            assert_eq!(rd.arr().unwrap(), 1);
+            assert_eq!(rd.i16().unwrap(), ERR_NONE);
+            let _ = rd.nstr().unwrap();
+            assert_eq!(rd.arr().unwrap(), 1); // 1 ACL deleted
+        }
+
+        // 6. Produce is now denied again, while Fetch still succeeds
+        let resp = handle_kafka_frame_ctx(&produce_frame(15, "orders", b"denied-again"), &log_mgr, &cfg, &mut alice_ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_produce_v1_error(&resp), ERR_TOPIC_AUTHORIZATION_FAILED);
+
+        let resp = handle_kafka_frame_ctx(&fetch_frame(16, "orders"), &log_mgr, &cfg, &mut alice_ctx, &mut cache)
+            .await
+            .unwrap()
+            .unwrap();
+        let (err, _) = parse_fetch_v0_error(&resp);
+        assert_eq!(err, ERR_NONE);
+
+        acl::store().clear();
     }
 }
