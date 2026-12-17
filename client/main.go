@@ -19,35 +19,43 @@ import (
 	"time"
 
 	pb "github.com/gradientgeeks/aerostream/go-controller/proto/aeromq"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
-// Security settings shared by the gRPC control-plane connection and the TCP
+// Security and output settings shared across gRPC, HTTP REST, and TCP
 // data-plane connections. Populated from CLI flags / env in main().
 var (
-	tlsEnabled     bool
-	tlsCAFile      string
-	tlsServerName  string
-	authToken      string
+	tlsEnabled    bool
+	tlsCAFile     string
+	tlsServerName string
+	authToken     string
+	httpAddrFlag  string
+	jsonOutput    bool
 )
 
 // bearerToken attaches an "authorization: Bearer <token>" header to every gRPC
-// call. RequireTransportSecurity is false so it also works over plaintext.
-type bearerToken struct{ token string }
+// call. RequireTransportSecurity matches whether --tls is enabled.
+type bearerToken struct {
+	token      string
+	requireTLS bool
+}
 
 func (b bearerToken) GetRequestMetadata(ctx context.Context, uri ...string) (map[string]string, error) {
 	return map[string]string{"authorization": "Bearer " + b.token}, nil
 }
-func (b bearerToken) RequireTransportSecurity() bool { return false }
+func (b bearerToken) RequireTransportSecurity() bool { return b.requireTLS }
 
 func main() {
+	defaultHTTP := os.Getenv("AEROSTREAM_HTTP_ADDR")
+	if defaultHTTP == "" {
+		defaultHTTP = "127.0.0.1:9001"
+	}
 	controllerAddr := flag.String("controller", "127.0.0.1:8001", "Go controller gRPC address")
-	flag.BoolVar(&tlsEnabled, "tls", false, "Use TLS for controller gRPC and broker data-plane connections")
+	flag.StringVar(&httpAddrFlag, "http", defaultHTTP, "Go controller HTTP REST address (or AEROSTREAM_HTTP_ADDR env)")
+	flag.BoolVar(&tlsEnabled, "tls", false, "Use TLS for controller gRPC/HTTP and broker data-plane connections")
 	flag.StringVar(&tlsCAFile, "ca", "", "CA certificate (PEM) used to verify server TLS certs")
 	flag.StringVar(&tlsServerName, "tls-server-name", "", "Override the server name used for TLS verification")
 	flag.StringVar(&authToken, "token", os.Getenv("AEROMQ_TOKEN"), "Bearer token for authentication (or AEROMQ_TOKEN env)")
+	flag.BoolVar(&jsonOutput, "json", false, "Output machine-readable JSON")
 	flag.Parse()
 
 	args := flag.Args()
@@ -128,7 +136,7 @@ func main() {
 		if len(args) < 2 {
 			log.Fatalf("Usage: client drain-broker <broker_id> [http_addr]")
 		}
-		httpAddr := "http://127.0.0.1:9001"
+		httpAddr := httpAddrFlag
 		if len(args) > 2 {
 			httpAddr = args[2]
 		}
@@ -137,108 +145,283 @@ func main() {
 		if len(args) < 2 {
 			log.Fatalf("Usage: client leave-controller <node_id> [http_addr]")
 		}
-		httpAddr := "http://127.0.0.1:9001"
+		httpAddr := httpAddrFlag
 		if len(args) > 2 {
 			httpAddr = args[2]
 		}
 		handleLeaveController(httpAddr, args[1])
+	case "delete-topic":
+		if len(args) < 2 {
+			log.Fatalf("Usage: client delete-topic <topic>")
+		}
+		conn, err := dialControllerGRPC(*controllerAddr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer conn.Close()
+		if err := runDeleteTopic(context.Background(), pb.NewAdminServiceClient(conn), args[1], os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "create-partitions":
+		if len(args) < 3 {
+			log.Fatalf("Usage: client create-partitions <topic> <new_total> [--validate-only]")
+		}
+		newTotal, err := parseUint32Arg(args[2], "new_total")
+		if err != nil {
+			log.Fatal(err)
+		}
+		cpFS := flag.NewFlagSet("create-partitions", flag.ExitOnError)
+		validateOnly := cpFS.Bool("validate-only", false, "Validate partition increase without applying")
+		_ = cpFS.Parse(args[3:])
+		conn, err := dialControllerGRPC(*controllerAddr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer conn.Close()
+		if err := runCreatePartitions(context.Background(), pb.NewAdminServiceClient(conn), args[1], newTotal, *validateOnly, os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "describe-configs":
+		if len(args) < 2 {
+			log.Fatalf("Usage: client describe-configs <topic>")
+		}
+		conn, err := dialControllerGRPC(*controllerAddr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer conn.Close()
+		if err := runDescribeConfigs(context.Background(), pb.NewDiscoveryServiceClient(conn), args[1], os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "alter-config":
+		opts, err := parseAlterConfigArgs(args[1:])
+		if err != nil {
+			log.Fatal(err)
+		}
+		conn, err := dialControllerGRPC(*controllerAddr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer conn.Close()
+		if err := runAlterConfig(context.Background(), pb.NewAdminServiceClient(conn), opts, os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "elect-leaders":
+		if len(args) < 3 {
+			log.Fatalf("Usage: client elect-leaders <topic> <partition> [--unclean]")
+		}
+		partID, err := parseUint32Arg(args[2], "partition")
+		if err != nil {
+			log.Fatal(err)
+		}
+		elFS := flag.NewFlagSet("elect-leaders", flag.ExitOnError)
+		unclean := elFS.Bool("unclean", false, "Perform unclean leader election instead of preferred")
+		_ = elFS.Parse(args[3:])
+		conn, err := dialControllerGRPC(*controllerAddr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer conn.Close()
+		if err := runElectLeaders(context.Background(), pb.NewAdminServiceClient(conn), args[1], partID, *unclean, os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "list-groups":
+		hc, baseURL := mustAdminHTTP(httpAddrFlag)
+		if err := runListGroups(hc, baseURL, authToken, os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "describe-lag":
+		groupFilter := ""
+		if len(args) > 1 {
+			groupFilter = args[1]
+		}
+		hc, baseURL := mustAdminHTTP(httpAddrFlag)
+		if err := runDescribeLag(hc, baseURL, authToken, groupFilter, os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "list-acls":
+		hc, baseURL := mustAdminHTTP(httpAddrFlag)
+		if err := runListACLs(hc, baseURL, authToken, os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "create-acl":
+		aclFS := flag.NewFlagSet("create-acl", flag.ExitOnError)
+		principal := aclFS.String("principal", "", "Principal (e.g. User:alice)")
+		resType := aclFS.String("resource-type", "TOPIC", "Resource type: TOPIC | GROUP | CLUSTER")
+		resName := aclFS.String("resource-name", "", "Resource name or pattern (e.g. orders-*)")
+		operation := aclFS.String("operation", "", "Operation: READ | WRITE | DESCRIBE | ALTER | ALL")
+		permission := aclFS.String("permission", "ALLOW", "Permission: ALLOW | DENY")
+		_ = aclFS.Parse(args[1:])
+		if *principal == "" || *resName == "" || *operation == "" {
+			log.Fatalf("Usage: client create-acl --principal <p> --resource-type <type> --resource-name <name> --operation <op> [--permission ALLOW|DENY]")
+		}
+		hc, baseURL := mustAdminHTTP(httpAddrFlag)
+		rule := restACLRule{
+			Principal:    *principal,
+			ResourceType: strings.ToUpper(*resType),
+			ResourceName: *resName,
+			Operation:    strings.ToUpper(*operation),
+			Permission:   strings.ToUpper(*permission),
+		}
+		if err := runCreateACL(hc, baseURL, authToken, rule, os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "delete-acl":
+		if len(args) < 2 {
+			log.Fatalf("Usage: client delete-acl <rule_id>")
+		}
+		hc, baseURL := mustAdminHTTP(httpAddrFlag)
+		if err := runDeleteACL(hc, baseURL, authToken, args[1], os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "list-users":
+		hc, baseURL := mustAdminHTTP(httpAddrFlag)
+		if err := runListUsers(hc, baseURL, authToken, os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "create-user":
+		if len(args) < 2 {
+			log.Fatalf("Usage: client create-user <username> [--role ADMIN|PRODUCER|CONSUMER|READONLY]")
+		}
+		uFS := flag.NewFlagSet("create-user", flag.ExitOnError)
+		role := uFS.String("role", "READONLY", "User role: ADMIN | PRODUCER | CONSUMER | READONLY")
+		_ = uFS.Parse(args[2:])
+		if uFS.NArg() > 0 && *role == "READONLY" {
+			*role = uFS.Arg(0)
+		}
+		hc, baseURL := mustAdminHTTP(httpAddrFlag)
+		if err := runCreateUser(hc, baseURL, authToken, args[1], strings.ToUpper(*role), os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "list-subjects":
+		hc, baseURL := mustAdminHTTP(httpAddrFlag)
+		if err := runListSubjects(hc, baseURL, authToken, os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "get-schema":
+		if len(args) < 2 {
+			log.Fatalf("Usage: client get-schema <subject> [version]")
+		}
+		version := "latest"
+		if len(args) > 2 {
+			version = args[2]
+		}
+		hc, baseURL := mustAdminHTTP(httpAddrFlag)
+		if err := runGetSchema(hc, baseURL, authToken, args[1], version, os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "register-schema":
+		if len(args) < 2 {
+			log.Fatalf("Usage: client register-schema <subject> [--type AVRO|JSON|PROTOBUF] (--schema <str> | --file <path>)")
+		}
+		rsFS := flag.NewFlagSet("register-schema", flag.ExitOnError)
+		schemaType := rsFS.String("type", "AVRO", "Schema type: AVRO | JSON | PROTOBUF")
+		inlineSchema := rsFS.String("schema", "", "Inline schema definition (or @path/to/file)")
+		filePath := rsFS.String("file", "", "Path to schema definition file")
+		_ = rsFS.Parse(args[2:])
+		if *inlineSchema == "" && *filePath == "" && rsFS.NArg() > 0 {
+			*inlineSchema = rsFS.Arg(0)
+		}
+		schemaStr, err := loadSchemaContent(*inlineSchema, *filePath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		hc, baseURL := mustAdminHTTP(httpAddrFlag)
+		if err := runRegisterSchema(hc, baseURL, authToken, args[1], *schemaType, schemaStr, os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
+	case "check-compatibility":
+		if len(args) < 2 {
+			log.Fatalf("Usage: client check-compatibility <subject> [--version latest|N] [--type AVRO|JSON|PROTOBUF] (--schema <str> | --file <path>)")
+		}
+		ccFS := flag.NewFlagSet("check-compatibility", flag.ExitOnError)
+		version := ccFS.String("version", "latest", "Target schema version (latest or version number)")
+		schemaType := ccFS.String("type", "AVRO", "Schema type: AVRO | JSON | PROTOBUF")
+		inlineSchema := ccFS.String("schema", "", "Inline schema definition (or @path/to/file)")
+		filePath := ccFS.String("file", "", "Path to schema definition file")
+		_ = ccFS.Parse(args[2:])
+		if *inlineSchema == "" && *filePath == "" && ccFS.NArg() > 0 {
+			*inlineSchema = ccFS.Arg(0)
+		}
+		schemaStr, err := loadSchemaContent(*inlineSchema, *filePath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		hc, baseURL := mustAdminHTTP(httpAddrFlag)
+		if err := runCheckCompatibility(hc, baseURL, authToken, args[1], *version, *schemaType, schemaStr, os.Stdout, jsonOutput); err != nil {
+			log.Fatal(err)
+		}
 	default:
 		printUsage()
 		os.Exit(1)
 	}
 }
 
+func mustAdminHTTP(addr string) (*http.Client, string) {
+	hc, err := newAdminHTTPClient(tlsEnabled, tlsCAFile, tlsServerName)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return hc, normalizeHTTPAddr(addr, tlsEnabled)
+}
+
 func printUsage() {
 	fmt.Println("AeroStream CLI Client")
 	fmt.Println("Usage:")
-	fmt.Println("  client --controller <host:port> <command> [args]")
-	fmt.Println("\nCommands:")
+	fmt.Println("  client [--controller <host:port>] [--http <url>] [--tls] [--ca <pem>] [--token <tok>] [--json] <command> [args]")
+	fmt.Println("\nCluster & Data Commands:")
 	fmt.Println("  metadata                                                   Fetch cluster topology details")
-	fmt.Println("  create-topic <topic> <partitions> <replication_factor>      Create a new topic with configurations")
+	fmt.Println("  create-topic <topic> <partitions> <replication_factor>     Create a new topic")
 	fmt.Println("  produce <topic> <partition> <message>                      Publish a message payload to a partition")
 	fmt.Println("  consume <topic> <partition> <offset> [--follow]            Retrieve messages starting from an offset")
-	fmt.Println("  consume-group <topic> <group-id> [--follow]                Consume a topic as part of a consumer group (join/heartbeat/commit)")
+	fmt.Println("  consume-group <topic> <group-id> [--follow]                Consume a topic as part of a consumer group")
 	fmt.Println("  drain-broker <broker_id> [http_addr]                       Evacuate partitions and safely drain a broker")
 	fmt.Println("  leave-controller <node_id> [http_addr]                     Remove a controller node from the Raft voter configuration")
 	fmt.Println("  bench [--producers <N>] [--messages <N>] [--size <bytes>]  Run high-concurrency producer benchmark")
 	fmt.Println("        [--topic <name>] [--partition <id>]")
 	fmt.Println("  integration-test                                           Run comprehensive integration test suite")
+	fmt.Println("\nTopic Admin Commands (gRPC):")
+	fmt.Println("  delete-topic <topic>                                       Delete a topic")
+	fmt.Println("  create-partitions <topic> <new_total> [--validate-only]    Increase partition count for a topic")
+	fmt.Println("  describe-configs <topic>                                   Show per-topic configuration overrides")
+	fmt.Println("  alter-config <topic> [--set k=v ...] [--delete k ...]      Alter per-topic configuration overrides")
+	fmt.Println("               [--replace-all] [--validate-only]")
+	fmt.Println("  elect-leaders <topic> <partition> [--unclean]              Trigger preferred or unclean leader election")
+	fmt.Println("\nConsumer Group & Lag Commands (REST):")
+	fmt.Println("  list-groups                                                List all consumer groups")
+	fmt.Println("  describe-lag [group_id]                                    Show consumer group partition lag")
+	fmt.Println("\nACL & User Commands (REST):")
+	fmt.Println("  list-acls                                                  List all ACL rules")
+	fmt.Println("  create-acl --principal <p> --resource-type <T>             Create an ACL rule")
+	fmt.Println("             --resource-name <n> --operation <op> [--permission ALLOW|DENY]")
+	fmt.Println("  delete-acl <rule_id>                                       Delete an ACL rule by ID")
+	fmt.Println("  list-users                                                 List all users")
+	fmt.Println("  create-user <username> [--role ADMIN|PRODUCER|CONSUMER|READONLY]")
+	fmt.Println("\nSchema Registry Commands (REST):")
+	fmt.Println("  list-subjects                                              List registered schema subjects")
+	fmt.Println("  get-schema <subject> [version]                             Fetch a schema (default: latest)")
+	fmt.Println("  register-schema <subject> [--type AVRO|JSON|PROTOBUF] (--schema <str> | --file <path>)")
+	fmt.Println("  check-compatibility <subject> [--version latest|N] [--type ...] (--schema <str> | --file <path>)")
 }
 
 func handleDrainBroker(httpAddr, brokerID string) {
-	if !strings.HasPrefix(httpAddr, "http://") && !strings.HasPrefix(httpAddr, "https://") {
-		httpAddr = "http://" + httpAddr
+	hc, baseURL := mustAdminHTTP(httpAddr)
+	if err := runDrainBroker(hc, baseURL, authToken, brokerID, os.Stdout, jsonOutput); err != nil {
+		log.Fatal(err)
 	}
-	url := fmt.Sprintf("%s/api/brokers/%s/drain", strings.TrimRight(httpAddr, "/"), brokerID)
-	req, err := http.NewRequest(http.MethodPost, url, nil)
-	if err != nil {
-		log.Fatalf("Failed to create drain request: %v", err)
-	}
-	if authToken != "" {
-		req.Header.Set("Authorization", "Bearer "+authToken)
-	}
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Fatalf("Failed to send drain request: %v", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		log.Fatalf("Drain failed (HTTP %d): %s", resp.StatusCode, string(body))
-	}
-	fmt.Printf("Broker %s drained successfully: %s\n", brokerID, string(body))
 }
 
 func handleLeaveController(httpAddr, nodeID string) {
-	if !strings.HasPrefix(httpAddr, "http://") && !strings.HasPrefix(httpAddr, "https://") {
-		httpAddr = "http://" + httpAddr
+	hc, baseURL := mustAdminHTTP(httpAddr)
+	if err := runLeaveController(hc, baseURL, authToken, nodeID, os.Stdout, jsonOutput); err != nil {
+		log.Fatal(err)
 	}
-	url := fmt.Sprintf("%s/leave?id=%s", strings.TrimRight(httpAddr, "/"), nodeID)
-	req, err := http.NewRequest(http.MethodPost, url, nil)
-	if err != nil {
-		log.Fatalf("Failed to create leave request: %v", err)
-	}
-	if authToken != "" {
-		req.Header.Set("Authorization", "Bearer "+authToken)
-	}
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Fatalf("Failed to send leave request: %v", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		log.Fatalf("Leave failed (HTTP %d): %s", resp.StatusCode, string(body))
-	}
-	fmt.Printf("Node %s removed from Raft configuration: %s\n", nodeID, string(body))
 }
 
 func connectController(addr string) pb.DiscoveryServiceClient {
-	var transportCreds credentials.TransportCredentials
-	if tlsEnabled {
-		if tlsCAFile != "" {
-			c, err := credentials.NewClientTLSFromFile(tlsCAFile, tlsServerName)
-			if err != nil {
-				log.Fatalf("Failed to load CA cert: %v", err)
-			}
-			transportCreds = c
-		} else {
-			transportCreds = credentials.NewTLS(&tls.Config{ServerName: tlsServerName})
-		}
-	} else {
-		transportCreds = insecure.NewCredentials()
-	}
-
-	opts := []grpc.DialOption{grpc.WithTransportCredentials(transportCreds)}
-	if authToken != "" {
-		opts = append(opts, grpc.WithPerRPCCredentials(bearerToken{token: authToken}))
-	}
-
-	conn, err := grpc.Dial(addr, opts...)
+	conn, err := dialControllerGRPC(addr)
 	if err != nil {
-		log.Fatalf("Failed to connect to controller gRPC: %v", err)
+		log.Fatal(err)
 	}
 	return pb.NewDiscoveryServiceClient(conn)
 }
@@ -317,18 +500,21 @@ func handleMetadata(addr string) {
 	if err != nil {
 		log.Fatalf("Failed to fetch metadata: %v", err)
 	}
-
-	fmt.Println("--- Active Brokers ---")
-	for _, b := range resp.Brokers {
-		fmt.Printf("Broker ID: %d | Address: %s:%d\n", b.BrokerId, b.Host, b.Port)
-	}
-
-	fmt.Println("\n--- Topics & Partitions ---")
-	for _, t := range resp.Topics {
-		fmt.Printf("Topic: %s\n", t.Topic)
-		for _, p := range t.Partitions {
-			fmt.Printf("  └─ Partition %d | Leader: %d | Replicas: %v\n", p.PartitionId, p.LeaderId, p.ReplicaIds)
+	if err := writeOutput(os.Stdout, jsonOutput, resp, func(w io.Writer) {
+		fmt.Fprintln(w, "--- Active Brokers ---")
+		for _, b := range resp.Brokers {
+			fmt.Fprintf(w, "Broker ID: %d | Address: %s:%d\n", b.BrokerId, b.Host, b.Port)
 		}
+
+		fmt.Fprintln(w, "\n--- Topics & Partitions ---")
+		for _, t := range resp.Topics {
+			fmt.Fprintf(w, "Topic: %s\n", t.Topic)
+			for _, p := range t.Partitions {
+				fmt.Fprintf(w, "  └─ Partition %d | Leader: %d | Replicas: %v\n", p.PartitionId, p.LeaderId, p.ReplicaIds)
+			}
+		}
+	}); err != nil {
+		log.Fatalf("Failed to write metadata output: %v", err)
 	}
 }
 
