@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::fs;
 use tokio::sync::mpsc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use super::provider::{StorageError, TieredStorageProvider};
 
@@ -57,6 +57,7 @@ impl OffloadTask {
 pub struct TieredStorageOffloader {
     provider: Arc<dyn TieredStorageProvider>,
     rx: mpsc::Receiver<OffloadTask>,
+    evict_local_after_upload: bool,
 }
 
 impl TieredStorageOffloader {
@@ -64,7 +65,17 @@ impl TieredStorageOffloader {
         provider: Arc<dyn TieredStorageProvider>,
         rx: mpsc::Receiver<OffloadTask>,
     ) -> Self {
-        Self { provider, rx }
+        Self {
+            provider,
+            rx,
+            evict_local_after_upload: true,
+        }
+    }
+
+    /// Controls whether the staged local `cold_dir` copy is removed after a successful remote upload.
+    pub fn with_evict_local(mut self, evict: bool) -> Self {
+        self.evict_local_after_upload = evict;
+        self
     }
 
     /// Spawns the offloader pipeline as a background Tokio task.
@@ -126,6 +137,20 @@ impl TieredStorageOffloader {
 
         // Upload idx file to provider
         self.provider.put_segment(&idx_key, &idx_bytes).await?;
+
+        // Evict the local staged copy once both remote uploads have succeeded so cold_dir stays bounded.
+        if self.evict_local_after_upload {
+            for p in [&task.log_path, &task.idx_path] {
+                if let Err(e) = fs::remove_file(p).await {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warn!(
+                            "[AeroMQ Tiered Storage] Uploaded segment {} but failed to evict local copy {:?}: {}",
+                            task.base_offset, p, e
+                        );
+                    }
+                }
+            }
+        }
 
         info!(
             "[AeroMQ Tiered Storage] Offload completed for {}/partition_{} base_offset={} (log={} bytes, idx={} bytes) -> provider '{}'",
@@ -194,5 +219,9 @@ mod tests {
         let fetched_idx = provider.get_segment(&task.idx_key()).await.unwrap();
         assert_eq!(fetched_log, b"sample log segment bytes");
         assert_eq!(fetched_idx, b"sample idx segment bytes");
+
+        // Verify local staged copies were evicted after successful remote upload
+        assert!(!log_file.exists(), "local staged .log should be evicted after offload");
+        assert!(!idx_file.exists(), "local staged .idx should be evicted after offload");
     }
 }

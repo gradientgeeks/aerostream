@@ -78,6 +78,8 @@ pub struct StorageConfig {
     pub max_open_segment_files: usize,
     /// Seconds without traffic before a partition goes dormant (fds closed, L1 index dropped). 0 disables.
     pub partition_idle_secs: u64,
+    /// Maximum local disk space (bytes) for the LRU read-through cache of remote tiered-storage segments.
+    pub max_cold_cache_bytes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -165,6 +167,7 @@ impl Default for StorageConfig {
             drop_cache_after_writeback: false,
             max_open_segment_files: crate::log::fd_pool::DEFAULT_CAPACITY,
             partition_idle_secs: 300,
+            max_cold_cache_bytes: crate::storage::DEFAULT_MAX_COLD_CACHE_BYTES,
         }
     }
 }
