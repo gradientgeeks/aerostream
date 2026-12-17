@@ -179,3 +179,64 @@ func (s *Store) TopicCompression() map[string]string {
 	}
 	return out
 }
+
+// ExportState serializes all quotas and topic compression overrides to JSON (for Raft snapshots/replication).
+func (s *Store) ExportState() ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	p := persisted{
+		Quotas:           make([]*Quota, 0, len(s.quotas)),
+		TopicCompression: make(map[string]string, len(s.compression)),
+	}
+	for _, q := range s.quotas {
+		cp := *q
+		if q.ProducerByteRate != nil {
+			v := *q.ProducerByteRate
+			cp.ProducerByteRate = &v
+		}
+		if q.ConsumerByteRate != nil {
+			v := *q.ConsumerByteRate
+			cp.ConsumerByteRate = &v
+		}
+		if q.RequestPercentage != nil {
+			v := *q.RequestPercentage
+			cp.RequestPercentage = &v
+		}
+		p.Quotas = append(p.Quotas, &cp)
+	}
+	sort.Slice(p.Quotas, func(i, j int) bool { return p.Quotas[i].key() < p.Quotas[j].key() })
+	for k, v := range s.compression {
+		p.TopicCompression[k] = v
+	}
+	return json.Marshal(p)
+}
+
+// ImportState restores quotas and topic compression overrides from JSON (for Raft restore/replication).
+func (s *Store) ImportState(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	var p persisted
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	quotas := make(map[string]*Quota, len(p.Quotas))
+	for _, q := range p.Quotas {
+		if q == nil {
+			continue
+		}
+		quotas[q.key()] = q
+	}
+	comp := make(map[string]string, len(p.TopicCompression))
+	for k, v := range p.TopicCompression {
+		comp[k] = v
+	}
+
+	s.mu.Lock()
+	s.quotas = quotas
+	s.compression = comp
+	err := s.saveLocked()
+	s.mu.Unlock()
+	return err
+}

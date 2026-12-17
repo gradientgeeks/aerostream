@@ -3,6 +3,7 @@ package auth
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 type Role string
@@ -48,9 +51,30 @@ const (
 )
 
 type User struct {
-	Username  string    `json:"username"`
-	Role      Role      `json:"role"`
-	CreatedAt time.Time `json:"created_at"`
+	Username     string    `json:"username"`
+	Role         Role      `json:"role"`
+	PasswordHash string    `json:"-"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// HashPassword hashes a plaintext password using bcrypt.
+func HashPassword(password string) (string, error) {
+	if password == "" {
+		return "", errors.New("password cannot be empty")
+	}
+	b, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// VerifyPassword checks a plaintext password against a bcrypt hash.
+func VerifyPassword(hash, password string) bool {
+	if hash == "" || password == "" {
+		return false
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 }
 
 type AclRule struct {
@@ -285,7 +309,122 @@ func (m *AclManager) AddUser(u *User) error {
 
 	copied := *u
 	copied.Username = username
+	// Preserve existing password hash if caller did not supply a new one.
+	if copied.PasswordHash == "" {
+		if existing, ok := m.users[username]; ok {
+			copied.PasswordHash = existing.PasswordHash
+		}
+	}
 	m.users[username] = &copied
+	return nil
+}
+
+// SetUserPassword hashes and updates the password for an existing user.
+func (m *AclManager) SetUserPassword(username, password string) error {
+	hash, err := HashPassword(password)
+	if err != nil {
+		return err
+	}
+	cleanName := strings.TrimPrefix(strings.TrimSpace(username), "User:")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.users[cleanName]
+	if !ok {
+		return fmt.Errorf("user %q not found", cleanName)
+	}
+	u.PasswordHash = hash
+	return nil
+}
+
+// Authenticate verifies username and password, returning a copy of the User on success.
+func (m *AclManager) Authenticate(username, password string) (*User, error) {
+	cleanName := strings.TrimPrefix(strings.TrimSpace(username), "User:")
+	m.mu.RLock()
+	u, ok := m.users[cleanName]
+	if !ok {
+		m.mu.RUnlock()
+		return nil, errors.New("invalid credentials")
+	}
+	copied := *u
+	m.mu.RUnlock()
+
+	if !VerifyPassword(copied.PasswordHash, password) {
+		return nil, errors.New("invalid credentials")
+	}
+	return &copied, nil
+}
+
+type persistedUser struct {
+	Username     string    `json:"username"`
+	Role         Role      `json:"role"`
+	PasswordHash string    `json:"password_hash,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+type persistedAuthState struct {
+	Users map[string]*persistedUser `json:"users"`
+	Rules map[string]*AclRule       `json:"rules"`
+}
+
+// ExportState serializes all users (including password hashes) and ACL rules to JSON for Raft replication/snapshots.
+func (m *AclManager) ExportState() ([]byte, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	st := persistedAuthState{
+		Users: make(map[string]*persistedUser, len(m.users)),
+		Rules: make(map[string]*AclRule, len(m.rules)),
+	}
+	for k, u := range m.users {
+		st.Users[k] = &persistedUser{
+			Username:     u.Username,
+			Role:         u.Role,
+			PasswordHash: u.PasswordHash,
+			CreatedAt:    u.CreatedAt,
+		}
+	}
+	for k, r := range m.rules {
+		cp := *r
+		st.Rules[k] = &cp
+	}
+	return json.Marshal(st)
+}
+
+// ImportState restores users and ACL rules from JSON bytes (for Raft replication/restore).
+func (m *AclManager) ImportState(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	var st persistedAuthState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return err
+	}
+
+	users := make(map[string]*User, len(st.Users))
+	for k, pu := range st.Users {
+		if pu == nil {
+			continue
+		}
+		users[k] = &User{
+			Username:     pu.Username,
+			Role:         pu.Role,
+			PasswordHash: pu.PasswordHash,
+			CreatedAt:    pu.CreatedAt,
+		}
+	}
+	rules := make(map[string]*AclRule, len(st.Rules))
+	for k, r := range st.Rules {
+		if r == nil {
+			continue
+		}
+		cp := *r
+		rules[k] = &cp
+	}
+
+	m.mu.Lock()
+	m.users = users
+	m.rules = rules
+	m.mu.Unlock()
 	return nil
 }
 

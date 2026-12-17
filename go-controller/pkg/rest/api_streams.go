@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gradientgeeks/aerostream/go-controller/pkg/streams"
+	"github.com/hashicorp/raft"
 )
 
 // StreamEngine exposes the stateful stream processing engine.
@@ -31,7 +32,21 @@ func (s *Server) initStreams() {
 	e.SetSink(s.streamSink)
 }
 
+// isStreamLeader reports whether this controller node is allowed to poll and
+// sink stream processing jobs. Only the Raft leader runs stream jobs in a
+// multi-controller cluster; FSM-only test instances (Raft == nil) are permitted.
+func (s *Server) isStreamLeader() bool {
+	if s.raftNode == nil {
+		return false
+	}
+	if s.raftNode.Raft == nil {
+		return true
+	}
+	return s.raftNode.Raft.State() == raft.Leader
+}
+
 // StartStreamPolling tails the topics consumed by stream jobs until ctx ends.
+// Polling and sinking are leader-gated so only the Raft leader executes stream jobs.
 func (s *Server) StartStreamPolling(ctx context.Context) {
 	if s.raftNode == nil {
 		return
@@ -40,6 +55,9 @@ func (s *Server) StartStreamPolling(ctx context.Context) {
 }
 
 func (s *Server) streamPartitions(topic string) []uint32 {
+	if !s.isStreamLeader() {
+		return nil
+	}
 	meta := s.raftNode.FSM.GetMetadata([]string{topic})
 	ts, ok := meta.Topics[topic]
 	if !ok {
@@ -76,6 +94,9 @@ func (s *Server) dialLeader(topic string, partition uint32) (net.Conn, error) {
 
 // streamFetch reads one payload from the broker data plane.
 func (s *Server) streamFetch(topic string, partition uint32, offset uint64) ([]byte, bool, error) {
+	if !s.isStreamLeader() {
+		return nil, false, nil
+	}
 	conn, err := s.dialLeader(topic, partition)
 	if err != nil {
 		return nil, false, err
@@ -112,7 +133,7 @@ func (s *Server) streamFetch(topic string, partition uint32, offset uint64) ([]b
 
 // streamSink produces a job result into its target topic (partition 0).
 func (s *Server) streamSink(topic, key string, value []byte) {
-	if s.raftNode == nil {
+	if !s.isStreamLeader() {
 		return
 	}
 	conn, err := s.dialLeader(topic, 0)

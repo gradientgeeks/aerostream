@@ -9,10 +9,9 @@ import (
 	"google.golang.org/grpc/credentials"
 )
 
-// ServerCredentials builds gRPC server transport credentials from the TLS
-// config. When CAFile is set, mTLS is enforced (clients must present a cert
-// signed by that CA). Returns nil credentials when TLS is disabled.
-func (t TLSConfig) ServerCredentials() (credentials.TransportCredentials, error) {
+// BuildTLSConfig builds a *tls.Config from the TLS settings.
+// Returns nil when TLS is disabled.
+func (t TLSConfig) BuildTLSConfig() (*tls.Config, error) {
 	if !t.Enabled {
 		return nil, nil
 	}
@@ -43,5 +42,16 @@ func (t TLSConfig) ServerCredentials() (credentials.TransportCredentials, error)
 		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
 	}
 
+	return tlsCfg, nil
+}
+
+// ServerCredentials builds gRPC server transport credentials from the TLS
+// config. When CAFile is set, mTLS is enforced (clients must present a cert
+// signed by that CA). Returns nil credentials when TLS is disabled.
+func (t TLSConfig) ServerCredentials() (credentials.TransportCredentials, error) {
+	tlsCfg, err := t.BuildTLSConfig()
+	if err != nil || tlsCfg == nil {
+		return nil, err
+	}
 	return credentials.NewTLS(tlsCfg), nil
 }

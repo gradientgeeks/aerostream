@@ -101,7 +101,8 @@ func main() {
 	}()
 
 	// Handle Join HTTP API and stats
-	http.HandleFunc("/join", func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/join", func(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("id")
 		addr := r.URL.Query().Get("addr")
 		if id == "" || addr == "" {
@@ -119,7 +120,7 @@ func main() {
 	})
 
 	// Handle Leave HTTP API for graceful scale-down
-	http.HandleFunc("/leave", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/leave", func(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("id")
 		if id == "" && (r.Method == http.MethodPost || r.Method == http.MethodDelete) {
 			var body struct {
@@ -143,7 +144,7 @@ func main() {
 		fmt.Fprintf(w, `{"success":true,"message":"node %s removed from raft configuration"}`+"\n", id)
 	})
 
-	http.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		meta := raftNode.FSM.GetMetadata(nil)
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, "{\n  \"node_id\": \"%s\",\n  \"state\": \"%s\",\n  \"leader\": \"%s\",\n",
@@ -155,7 +156,10 @@ func main() {
 	// Register REST API endpoints for Web UI and Schema Registry
 	schemaReg := schemaregistry.NewRegistry()
 	restServer := rest.NewServer(raftNode, cfg.HTTPAddr, schemaReg)
-	restServer.RegisterRoutes(http.DefaultServeMux)
+	restServer.SetAuthConfig(cfg.Auth)
+	restServer.SetCORSAllowedOrigins(cfg.HTTP.CORSAllowedOrigins)
+	restServer.SetMaxBodyBytes(cfg.HTTP.MaxBodyBytes)
+	restServer.RegisterRoutes(mux)
 
 	// Serve Web UI Console if ui-dir is provided and valid
 	if *uiDir != "" {
@@ -181,21 +185,21 @@ func main() {
 				}
 
 				// Primary AeroStream Console endpoint
-				http.HandleFunc("/aerostream/console", func(w http.ResponseWriter, r *http.Request) {
+				mux.HandleFunc("/aerostream/console", func(w http.ResponseWriter, r *http.Request) {
 					http.Redirect(w, r, "/aerostream/console/", http.StatusMovedPermanently)
 				})
-				http.HandleFunc("/aerostream/console/", spaHandler("/aerostream/console/"))
+				mux.HandleFunc("/aerostream/console/", spaHandler("/aerostream/console/"))
 
 				// Backward compatibility alias: /aeromq/console
-				http.HandleFunc("/aeromq/console", func(w http.ResponseWriter, r *http.Request) {
+				mux.HandleFunc("/aeromq/console", func(w http.ResponseWriter, r *http.Request) {
 					http.Redirect(w, r, "/aerostream/console/", http.StatusMovedPermanently)
 				})
-				http.HandleFunc("/aeromq/console/", func(w http.ResponseWriter, r *http.Request) {
+				mux.HandleFunc("/aeromq/console/", func(w http.ResponseWriter, r *http.Request) {
 					http.Redirect(w, r, "/aerostream/console/", http.StatusMovedPermanently)
 				})
 
 				// Root redirect to console
-				http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+				mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path == "/" {
 						http.Redirect(w, r, "/aerostream/console/", http.StatusFound)
 						return
@@ -209,10 +213,28 @@ func main() {
 		}
 	}
 
-	// Run HTTP server
+	// Run HTTP/HTTPS server with security middleware (CORS, MaxBytesReader, Auth/ACL)
+	httpSrv := &http.Server{
+		Addr:    cfg.HTTPAddr,
+		Handler: restServer.Handler(mux),
+	}
+	if cfg.HTTP.TLS.Enabled {
+		tlsCfg, err := cfg.HTTP.TLS.BuildTLSConfig()
+		if err != nil {
+			log.Fatalf("Failed to configure HTTP TLS: %v", err)
+		}
+		httpSrv.TLSConfig = tlsCfg
+	}
 	go func() {
-		log.Printf("[AeroMQ Controller] HTTP API server listening on %s", cfg.HTTPAddr)
-		if err := http.ListenAndServe(cfg.HTTPAddr, nil); err != nil {
+		if cfg.HTTP.TLS.Enabled {
+			log.Printf("[AeroMQ Controller] HTTPS API server listening on %s (auth=%v)", cfg.HTTPAddr, cfg.Auth.IsHTTPEnabled())
+			if err := httpSrv.ListenAndServeTLS(cfg.HTTP.TLS.CertFile, cfg.HTTP.TLS.KeyFile); err != nil {
+				log.Printf("HTTPS server error: %v", err)
+			}
+			return
+		}
+		log.Printf("[AeroMQ Controller] HTTP API server listening on %s (auth=%v)", cfg.HTTPAddr, cfg.Auth.IsHTTPEnabled())
+		if err := httpSrv.ListenAndServe(); err != nil {
 			log.Printf("HTTP server error: %v", err)
 		}
 	}()

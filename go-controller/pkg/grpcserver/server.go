@@ -39,7 +39,7 @@ func NewServer(raftNode *consensus.RaftNode, failureDetectionInterval time.Durat
 func (s *Server) startFailureDetection() {
 	ticker := time.NewTicker(s.failureDetectionInterval)
 	for range ticker.C {
-		if s.RaftNode.Raft.State() == raft.Leader {
+		if s.RaftNode != nil && s.RaftNode.Raft != nil && s.RaftNode.Raft.State() == raft.Leader {
 			_ = s.RaftNode.Propose(consensus.CmdCleanInactive, nil)
 		}
 	}
@@ -52,6 +52,12 @@ func generateMemberID() string {
 }
 
 func (s *Server) checkLeader() error {
+	if s.RaftNode == nil {
+		return status.Errorf(codes.Unavailable, "raft node not initialized")
+	}
+	if s.RaftNode.Raft == nil {
+		return nil
+	}
 	if s.RaftNode.Raft.State() != raft.Leader {
 		leaderAddr := s.RaftNode.Raft.Leader()
 		return status.Errorf(codes.Unavailable, "node is not the cluster leader; current leader is: %s", leaderAddr)
@@ -408,22 +414,34 @@ func (s *Server) JoinGroup(ctx context.Context, req *pb.JoinGroupRequest) (*pb.J
 }
 
 func (s *Server) HeartbeatGroup(ctx context.Context, req *pb.HeartbeatGroupRequest) (*pb.HeartbeatGroupResponse, error) {
-	// Basic validation, read local metadata
+	if err := s.checkLeader(); err != nil {
+		return nil, err
+	}
+
+	payload := struct {
+		GroupID  string `json:"group_id"`
+		MemberID string `json:"member_id"`
+	}{
+		GroupID:  req.GroupId,
+		MemberID: req.MemberId,
+	}
+
+	if err := s.RaftNode.Propose(consensus.CmdHeartbeatGroup, payload); err != nil {
+		var ae *consensus.AdminError
+		if errors.As(err, &ae) && ae.Code == consensus.ErrUnknownMemberID {
+			return &pb.HeartbeatGroupResponse{Status: pb.HeartbeatGroupResponse_UNKNOWN_MEMBER}, nil
+		}
+		return nil, status.Errorf(codes.Internal, "failed to apply group heartbeat: %v", err)
+	}
+
 	meta := s.RaftNode.FSM.GetMetadata(nil)
 	cg, exists := meta.ConsumerGroups[req.GroupId]
 	if !exists {
 		return &pb.HeartbeatGroupResponse{Status: pb.HeartbeatGroupResponse_UNKNOWN_MEMBER}, nil
 	}
-
-	member, exists := cg.Members[req.MemberId]
-	if !exists {
+	if _, exists := cg.Members[req.MemberId]; !exists {
 		return &pb.HeartbeatGroupResponse{Status: pb.HeartbeatGroupResponse_UNKNOWN_MEMBER}, nil
 	}
-
-	// Update last seen in local memory (optional: could propose heartbeat to Raft, but group heartbeat
-	// is high frequency so usually handled locally on coordinator, and only rebalances propagate.
-	// We'll keep it simple: if generation is mismatched, trigger rebalance).
-	member.LastSeen = time.Now()
 
 	if cg.Generation != req.GenerationId {
 		return &pb.HeartbeatGroupResponse{Status: pb.HeartbeatGroupResponse_REBALANCE_IN_PROGRESS}, nil
